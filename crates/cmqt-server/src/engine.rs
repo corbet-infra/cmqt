@@ -46,6 +46,22 @@ impl Alert {
     }
 }
 
+/// How bad a firing alert is; `Critical` outranks `Warning`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Warning,
+    Critical,
+}
+
+impl Severity {
+    fn colour(self) -> &'static str {
+        match self {
+            Severity::Critical => "red",
+            Severity::Warning => "orange",
+        }
+    }
+}
+
 /// Firing alerts.
 #[derive(Debug, Default)]
 pub struct Firing {
@@ -68,19 +84,39 @@ impl Firing {
     /// matches when the alert's label equals any of the listed values). Attention rules never match.
     /// `*` with an empty scope matches nothing: it would stand for every alert of the fleet.
     pub fn matches(&self, names: &[String], scope: &BTreeMap<String, Vec<String>>) -> bool {
+        self.worst_severity(names, scope).is_some()
+    }
+
+    /// The worst severity among the alerts `matches` would accept (`None` when none match).
+    /// An alert without a `severity="critical"` label counts as a warning.
+    pub fn worst_severity(
+        &self,
+        names: &[String],
+        scope: &BTreeMap<String, Vec<String>>,
+    ) -> Option<Severity> {
         let any = names.iter().any(|n| n == ANY_ALERT);
         if any && scope.is_empty() {
-            return false;
+            return None;
         }
-        self.alerts.iter().any(|a| {
-            !a.is_attention()
-                && a.labels
-                    .get("alertname")
-                    .is_some_and(|n| any || names.contains(n))
-                && scope
-                    .iter()
-                    .all(|(k, vals)| a.labels.get(k).is_some_and(|v| vals.contains(v)))
-        })
+        self.alerts
+            .iter()
+            .filter(|a| {
+                !a.is_attention()
+                    && a.labels
+                        .get("alertname")
+                        .is_some_and(|n| any || names.contains(n))
+                    && scope
+                        .iter()
+                        .all(|(k, vals)| a.labels.get(k).is_some_and(|v| vals.contains(v)))
+            })
+            .map(|a| {
+                if a.labels.get("severity").is_some_and(|s| s == "critical") {
+                    Severity::Critical
+                } else {
+                    Severity::Warning
+                }
+            })
+            .max()
     }
 
     /// Any firing alert but an attention rule whose `host_name` is `device` (topology nodes).
@@ -212,7 +248,8 @@ pub fn compute_tile(
     let value = samples
         .and_then(|s| s.get(&tile.record.0, &tile.record.1))
         .filter(|v| v.is_finite());
-    let issue = firing.is_some_and(|f| f.matches(&tile.alerts, &tile.scope));
+    let worst = firing.and_then(|f| f.worst_severity(&tile.alerts, &tile.scope));
+    let issue = worst.is_some();
     let aggregate = screen.kind != "device";
     let state = if issue {
         TileState::Issue
@@ -236,9 +273,12 @@ pub fn compute_tile(
         Some(v) => TileMsg {
             v: Some(v),
             d: format_value(v, tile.unit.as_deref(), tile.decimals),
-            // an unknown tile never shows a state colour from a threshold (never green without data)
+            // an unknown tile never shows a state colour from a threshold (never green without data);
+            // an issue tile takes the worst severity of its alerts, not the threshold
             c: if state == TileState::Unknown {
                 state_colour(state).into()
+            } else if let Some(sev) = worst {
+                sev.colour().into()
             } else {
                 threshold_colour(v, &tile.steps)
             },
@@ -248,7 +288,9 @@ pub fn compute_tile(
         None => TileMsg {
             v: None,
             d: "n/a".into(),
-            c: state_colour(state).into(),
+            c: worst
+                .map_or_else(|| state_colour(state), Severity::colour)
+                .into(),
             s: state,
             t: now,
         },
@@ -1041,5 +1083,41 @@ mod tests {
         assert_eq!(t["nodes"].as_array().unwrap().len(), 1);
         assert_eq!(t["edges"].as_array().unwrap().len(), 1);
         assert_eq!(t["brackets"][0]["members"], json!(["srv"]));
+    }
+    #[test]
+    fn issue_tile_colour_follows_worst_severity() {
+        let sc = screen(
+            "cld-1",
+            "device",
+            false,
+            vec![tile("ram", &["*"], &[("host_name", &["cld-1"])], None)],
+        );
+        let mut sm = Samples::default();
+        sm.insert("cld-1", "ram", 0.1);
+        let colour = |a: &[Alert]| calc(Tree::Internal, &sc, Some(&sm), Some(&firing(a)));
+        let warn = Alert::new("A", &[("host_name", "cld-1"), ("severity", "warning")]);
+        let crit = Alert::new("B", &[("host_name", "cld-1"), ("severity", "critical")]);
+        let att = Alert::new("C", &[("host_name", "cld-1"), ("kind", "attention")]);
+        let m = colour(std::slice::from_ref(&warn));
+        assert_eq!((m.s, m.c.as_str()), (TileState::Issue, "orange"));
+        let m = colour(std::slice::from_ref(&crit));
+        assert_eq!((m.s, m.c.as_str()), (TileState::Issue, "red"));
+        let m = colour(&[warn.clone(), crit.clone()]);
+        assert_eq!(m.c, "red");
+        let m = colour(&[att]);
+        assert_eq!((m.s, m.c.as_str()), (TileState::Ok, "green"));
+        let m = colour(&[]);
+        assert_eq!(m.c, "green");
+    }
+
+    #[test]
+    fn worst_severity_rules() {
+        let f = firing(&[Alert::new("A", &[("host_name", "x")])]);
+        let none = BTreeMap::new();
+        assert_eq!(f.worst_severity(&["*".to_string()], &none), None);
+        assert_eq!(
+            f.worst_severity(&["A".to_string()], &none),
+            Some(Severity::Warning)
+        );
     }
 }
