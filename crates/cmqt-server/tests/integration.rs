@@ -134,7 +134,7 @@ struct VmState {
     no_tiles: bool,
     /// Firing alerts: `(alertname, [(label, value)])`.
     firing: Vec<(String, Vec<(String, String)>)>,
-    /// D86: the `count_over_time` query answers with the firing list (every warning has lasted) or with nothing.
+    /// D86: the `corbet:warning_lasting` query answers with the firing list (every warning has lasted) or with nothing.
     lasting: bool,
 }
 
@@ -167,11 +167,11 @@ impl Vm {
                         json!({"status":"error","errorType":"bad_data","error":"cannot parse"})
                             .to_string(),
                     )
-                } else if line.contains("ALERTS") {
+                } else if line.contains("ALERTS") || line.contains("warning_lasting") {
                     let r: Vec<Value> = s
                         .firing
                         .iter()
-                        .filter(|_| s.lasting || !line.contains("count_over_time"))
+                        .filter(|_| s.lasting || !line.contains("warning_lasting"))
                         .map(|(a, labels)| {
                             let mut m = json!({"alertname":a,"alertstate":"firing"});
                             for (k, v) in labels {
@@ -587,7 +587,9 @@ async fn publishes_on_change_only_and_refreshes() {
     let ram = w.on("internal/srv/ram");
     assert_eq!(ram.len(), 2, "the change is published");
     assert_eq!(ram[1].payload["d"], "95.0 %");
-    assert_ne!(ram[0].payload["c"], ram[1].payload["c"]);
+    // D86: the ram tile is backed by alerts, so its colour no longer follows the threshold; the value is what changed
+    assert_ne!(ram[0].payload["v"], ram[1].payload["v"]);
+    assert_eq!(ram[1].payload["c"], "green");
     assert_eq!(
         w.on("internal/srv/disk").len(),
         1,

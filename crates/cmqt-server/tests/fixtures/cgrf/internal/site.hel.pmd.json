@@ -73,7 +73,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-0\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-0\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-0\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -133,7 +133,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-1\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-1\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-1\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -193,7 +193,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-2\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-2\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-2\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -253,7 +253,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-3\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-3\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-3\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -313,7 +313,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-4\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-4\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-4\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -373,7 +373,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-5\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-5\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-5\"}) or vector(0))",
           "refId": "A"
         }
       ],
@@ -433,7 +433,7 @@
       ],
       "targets": [
         {
-          "expr": "count(ALERTS{alertstate=\"firing\",kind!=\"attention\",host_name=~\"cld-6\"}) or vector(0)",
+          "expr": "(count(ALERTS{alertstate=\"firing\",severity=\"critical\",kind!=\"attention\",host_name=~\"cld-6\"}) or vector(0)) + (count(corbet:warning_lasting{host_name=~\"cld-6\"}) or vector(0))",
           "refId": "A"
         }
       ],

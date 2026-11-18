@@ -306,11 +306,14 @@ pub fn compute_tile(
             v: Some(v),
             d: format_value(v, tile.unit.as_deref(), tile.decimals),
             // an unknown tile never shows a state colour from a threshold (never green without data);
-            // an issue tile takes the worst severity of its alerts, not the threshold
+            // an issue tile takes the worst severity of its alerts, not the threshold;
+            // D86: a tile backed by alerts is coloured by them alone (red/orange or its ok colour), never by a threshold
             c: if state == TileState::Unknown {
                 state_colour(state).into()
             } else if let Some(sev) = worst {
                 sev.colour().into()
+            } else if !tile.alerts.is_empty() {
+                state_colour(state).into()
             } else {
                 threshold_colour(v, &tile.steps)
             },
@@ -563,7 +566,8 @@ mod tests {
             Some(&samples("srv", "ram", 0.95)),
             Some(&f),
         );
-        assert_eq!(m.c, "red");
+        // D86: the tile is backed by alerts, so no threshold paints it
+        assert_eq!(m.c, "green");
     }
 
     #[test]
@@ -1226,5 +1230,30 @@ mod tests {
         assert_eq!(both.worst_severity(&n, &none), Some(Severity::Critical));
         let att = Alert::new("A", &[("host_name", "srv"), ("kind", "attention")]);
         assert_eq!(w(att).worst_severity(&n, &none), None);
+    }
+
+    #[test]
+    fn d86_alert_backed_tile_ignores_thresholds_others_keep_them() {
+        let f = Firing::default();
+        let backed = screen(
+            "srv",
+            "device",
+            false,
+            vec![tile(
+                "ram",
+                &["DeviceMemoryLow"],
+                &[("host_name", &["srv"])],
+                None,
+            )],
+        );
+        let sm = samples("srv", "ram", 0.95);
+        // alerts configured, none colouring: the ok colour, however high the value
+        assert_eq!(
+            calc(Tree::Internal, &backed, Some(&sm), Some(&f)).c,
+            "green"
+        );
+        // no alerts configured: the threshold still paints
+        let bare = screen("srv", "device", false, vec![tile("ram", &[], &[], None)]);
+        assert_eq!(calc(Tree::Internal, &bare, Some(&sm), Some(&f)).c, "red");
     }
 }

@@ -11,22 +11,12 @@ use crate::engine::{Alert, Firing, Samples};
 pub const TILE_QUERY: &str = "corbet:tile:value";
 pub const ALERT_QUERY: &str = r#"ALERTS{alertstate="firing"}"#;
 
-// Charter D86: a warning colours a tile (orange) only once it has lasted. "Lasting" = the alert is
-// firing in at least LASTING_SHARE of the LASTING_STEP steps of the last LASTING_WINDOW. A share, not
-// "continuous": vmalert has no state restore, so every restart interrupts an alert for its `for`.
-pub const LASTING_WINDOW: &str = "6h";
-pub const LASTING_STEP: &str = "5m";
-/// 0.9 of the 72 steps in 6 h / 5 m, rounded up: 65.
-pub const LASTING_STEPS_MIN: u32 = 65;
-/// The lasting query is refreshed at most this often (the box is an e2-micro).
+/// Charter D86: a warning colours a tile (orange) only once it has lasted. "Lasting" is defined ONCE, by the box's
+/// recording rule `corbet:warning_lasting` (modules/observability/box.nix in infra): the warning is firing in at
+/// least 90 % of the 5-minute steps of the last 6 h. The recorded series keeps the `ALERTS` labels.
+pub const LASTING_SERIES: &str = "corbet:warning_lasting";
+/// The lasting series is refreshed at most this often (the box is an e2-micro).
 const LASTING_REFRESH: Duration = Duration::from_secs(60);
-
-/// The query for warnings that have lasted (criticals and attention rules are excluded).
-pub fn lasting_query() -> String {
-    format!(
-        r#"count_over_time(ALERTS{{alertstate="firing",severity!="critical",kind!="attention"}}[{LASTING_WINDOW}:{LASTING_STEP}]) >= {LASTING_STEPS_MIN}"#
-    )
-}
 
 type LabelSet = BTreeMap<String, String>;
 
@@ -54,7 +44,7 @@ fn lasting(agent: &ureq::Agent, base: &str) -> Vec<LabelSet> {
     {
         return v.clone();
     }
-    match instant(agent, base, &lasting_query()) {
+    match instant(agent, base, LASTING_SERIES) {
         Ok(r) => {
             let v: Vec<LabelSet> = r.iter().filter_map(|x| label_set(&x["metric"])).collect();
             *cache = Some((Instant::now(), v.clone()));
@@ -235,10 +225,5 @@ mod tests {
         let f = firing_from(&r, &l);
         assert!(f.alerts[0].lasting && !f.alerts[1].lasting);
         assert!(firing_from(&r, &[]).alerts.iter().all(|a| !a.lasting));
-    }
-
-    #[test]
-    fn lasting_query_uses_constants() {
-        assert!(lasting_query().contains("[6h:5m]) >= 65"));
     }
 }
