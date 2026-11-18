@@ -110,6 +110,11 @@ export function colourClass(c: string): string {
   return KNOWN_COLOURS.has(base) ? `c-${base}` : "c-none";
 }
 
+/** An issue is orange when the server says so (warning-only alerts), red otherwise (also for old servers sending no colour). */
+export function issueOrange(state: string, c: string | undefined): boolean {
+  return state === "issue" && c === "orange";
+}
+
 /** Stack order for the single-column phone layout: top to bottom, left to right. */
 export function stackOrder(tiles: LayoutTile[]): LayoutTile[] {
   return [...tiles].sort((a, b) => a.grid.y - b.grid.y || a.grid.x - b.grid.x);

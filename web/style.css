@@ -68,6 +68,8 @@ a.tile:hover, a.tile:focus-visible { border-color: var(--fg); outline: none; }
 /* An issue is never colour alone: thick outline plus a text badge. */
 .s-issue { border-color: var(--red); }
 .tile-mark { position: absolute; top: 6px; right: 8px; font-size: .7rem; font-weight: 700; text-transform: uppercase; color: #fff; background: var(--red); padding: 1px 6px; border-radius: 4px; }
+.s-issue.k-orange { border-color: var(--orange); }
+.k-orange .tile-mark { background: var(--orange); }
 .s-unknown .tile-value, .s-greyed .tile-value { color: var(--grey); }
 .board.greyed { opacity: .6; }
 
@@ -98,4 +100,5 @@ a.tile:hover, a.tile:focus-visible { border-color: var(--fg); outline: none; }
 /* Topology node state: colour plus the "!" and tooltip text, never colour alone. */
 .topology .node.s-ok { stroke: var(--green); stroke-width: 2.5; }
 .topology .node.s-issue { stroke: var(--red); stroke-width: 4; }
+.topology .node.s-issue.k-orange { stroke: var(--orange); }
 .topology .node.s-unknown, .topology .node.s-greyed { stroke: var(--grey); }

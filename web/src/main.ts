@@ -2,6 +2,7 @@ import mqtt from "mqtt";
 
 import {
   colourClass,
+  issueOrange,
   freshness,
   parseHost,
   screenUrl,
@@ -136,7 +137,7 @@ function renderLayout(l: Layout, h: HostInfo): void {
 }
 
 function paintNodeTile(id: string, m: TileMsg): void {
-  if (topologySvg && !nodes.has(id)) paintNode(topologySvg, id, m.s, m.d);
+  if (topologySvg && !nodes.has(id)) paintNode(topologySvg, id, m.s, m.d, m.c);
 }
 
 function paintTile(id: string): void {
@@ -152,6 +153,7 @@ function paintTile(id: string): void {
     return;
   }
   n.classList.add(colourClass(m.c), `s-${m.s}`);
+  if (issueOrange(m.s, m.c)) n.classList.add("k-orange");
   value.textContent = m.d;
   mark.hidden = m.s !== "issue";
 }

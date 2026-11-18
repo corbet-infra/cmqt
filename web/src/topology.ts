@@ -1,7 +1,7 @@
 // Topology geometry (pure) and SVG drawing.
 
 import type { Topology } from "./logic.ts";
-import { screenUrl, type Tld } from "./logic.ts";
+import { issueOrange, screenUrl, type Tld } from "./logic.ts";
 
 export const BOX_W = 120;
 export const BOX_H = 44;
@@ -128,11 +128,12 @@ export function drawTopology(t: Topology, tld: Tld): SVGSVGElement {
 }
 
 /** Colour a node by its `topology/<device>` tile: ok, issue (with a text badge), unknown or greyed. */
-export function paintNode(svg: SVGSVGElement, device: string, state: string, word: string): void {
+export function paintNode(svg: SVGSVGElement, device: string, state: string, word: string, colour?: string): void {
   for (const r of Array.from(svg.querySelectorAll("rect.node"))) {
     if (r.getAttribute("data-device") !== device) continue;
-    r.classList.remove("s-ok", "s-issue", "s-unknown", "s-greyed");
+    r.classList.remove("s-ok", "s-issue", "s-unknown", "s-greyed", "k-orange");
     r.classList.add(`s-${state}`);
+    if (issueOrange(state, colour)) r.classList.add("k-orange");
     const title = r.parentElement?.querySelector("title") ?? r.parentElement?.appendChild(document.createElementNS(NS, "title"));
     if (title) title.textContent = `${device}: ${word}`;
     const label = r.parentElement?.querySelector(".node-label");

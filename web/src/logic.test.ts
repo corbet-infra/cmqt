@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { colourClass, freshness, parseHost, screenUrl, stackOrder } from "./logic.ts";
+import { colourClass, issueOrange, freshness, parseHost, screenUrl, stackOrder } from "./logic.ts";
 import { layoutTopology } from "./topology.ts";
 
 test("screen comes from the path", () => {
@@ -70,4 +70,11 @@ test("topology places boxes by group, row and column and drops dangling edges", 
   assert.equal(s.edges.length, 1);
   assert.equal(s.brackets.length, 1);
   assert.equal(s.boxes.find((x) => x.device === "fra-1")?.planned, true);
+});
+
+test("issueOrange: only an issue with the orange colour", () => {
+  assert.equal(issueOrange("issue", "orange"), true);
+  assert.equal(issueOrange("issue", "red"), false);
+  assert.equal(issueOrange("issue", undefined), false);
+  assert.equal(issueOrange("ok", "orange"), false);
 });

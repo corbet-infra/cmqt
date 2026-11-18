@@ -121,9 +121,22 @@ impl Firing {
 
     /// Any firing alert but an attention rule whose `host_name` is `device` (topology nodes).
     pub fn device_has_alert(&self, device: &str) -> bool {
+        self.device_worst_severity(device).is_some()
+    }
+
+    /// The worst severity among the alerts `device_has_alert` would count (`None` when none).
+    pub fn device_worst_severity(&self, device: &str) -> Option<Severity> {
         self.alerts
             .iter()
-            .any(|a| !a.is_attention() && a.labels.get("host_name").is_some_and(|h| h == device))
+            .filter(|a| !a.is_attention() && a.labels.get("host_name").is_some_and(|h| h == device))
+            .map(|a| {
+                if a.labels.get("severity").is_some_and(|s| s == "critical") {
+                    Severity::Critical
+                } else {
+                    Severity::Warning
+                }
+            })
+            .max()
     }
 }
 
@@ -144,11 +157,16 @@ pub fn state_word(s: TileState) -> &'static str {
     }
 }
 
-fn state_only(s: TileState, now: u64) -> TileMsg {
+/// State-only message; an issue takes the worst alert severity's colour (`worst`), else the state colour.
+fn state_only(s: TileState, worst: Option<Severity>, now: u64) -> TileMsg {
+    let c = match (s, worst) {
+        (TileState::Issue, Some(sev)) => sev.colour(),
+        _ => state_colour(s),
+    };
     TileMsg {
         v: None,
         d: state_word(s).into(),
-        c: state_colour(s).into(),
+        c: c.into(),
         s,
         t: now,
     }
@@ -234,7 +252,7 @@ pub fn compute_tile(
 ) -> TileMsg {
     if screen.greyed {
         return if tree == Tree::Public {
-            state_only(TileState::Greyed, now)
+            state_only(TileState::Greyed, None, now)
         } else {
             TileMsg {
                 v: None,
@@ -267,7 +285,7 @@ pub fn compute_tile(
         TileState::Unknown
     };
     if tree == Tree::Public {
-        return state_only(state, now);
+        return state_only(state, worst, now);
     }
     match value {
         Some(v) => TileMsg {
@@ -316,17 +334,18 @@ pub fn topology_tiles(
             if flag("planned") {
                 return None;
             }
+            let worst = firing.and_then(|f| f.device_worst_severity(device));
             let state = if flag("greyed") {
                 TileState::Greyed
             } else {
                 match firing {
                     None => TileState::Unknown,
-                    Some(f) if f.device_has_alert(device) => TileState::Issue,
+                    Some(_) if worst.is_some() => TileState::Issue,
                     Some(_) if no_data(device) => TileState::Unknown,
                     Some(_) => TileState::Ok,
                 }
             };
-            Some((device.to_string(), state_only(state, now)))
+            Some((device.to_string(), state_only(state, worst, now)))
         })
         .collect()
 }
@@ -723,7 +742,10 @@ mod tests {
             (ok.v, ok.d.as_str(), ok.c.as_str(), ok.s),
             (None, "OK", "green", TileState::Ok)
         );
-        let f = firing(&[Alert::new("DeviceMemoryLow", &[("host_name", "srv")])]);
+        let f = firing(&[Alert::new(
+            "DeviceMemoryLow",
+            &[("host_name", "srv"), ("severity", "critical")],
+        )]);
         let bad = calc(Tree::Public, &sc, Some(&sm), Some(&f));
         assert_eq!(
             (bad.v, bad.d.as_str(), bad.c.as_str(), bad.s),
@@ -1108,6 +1130,46 @@ mod tests {
         assert_eq!((m.s, m.c.as_str()), (TileState::Ok, "green"));
         let m = colour(&[]);
         assert_eq!(m.c, "green");
+    }
+
+    #[test]
+    fn topology_node_colour_follows_worst_severity() {
+        let topo = json!({"nodes":[{"device":"n"}]});
+        let node = |al: &[Alert]| {
+            let f = firing(al);
+            topology_tiles(&topo, Some(&f), &|_| false, 5).remove(0).1
+        };
+        let warn = Alert::new("A", &[("host_name", "n"), ("severity", "warning")]);
+        let crit = Alert::new("B", &[("host_name", "n"), ("severity", "critical")]);
+        let att = Alert::new("C", &[("host_name", "n"), ("kind", "attention")]);
+        let m = node(std::slice::from_ref(&warn));
+        assert_eq!((m.s, m.c.as_str()), (TileState::Issue, "orange"));
+        let m = node(std::slice::from_ref(&crit));
+        assert_eq!((m.s, m.c.as_str()), (TileState::Issue, "red"));
+        assert_eq!(node(&[warn, crit]).c, "red");
+        let m = node(&[att]);
+        assert_eq!((m.s, m.c.as_str()), (TileState::Ok, "green"));
+    }
+
+    #[test]
+    fn public_state_only_tile_carries_worst_severity_colour() {
+        let sc = screen(
+            "cld-1",
+            "device",
+            false,
+            vec![tile("ram", &["*"], &[("host_name", &["cld-1"])], None)],
+        );
+        let warn = Alert::new("A", &[("host_name", "cld-1"), ("severity", "warning")]);
+        let crit = Alert::new("B", &[("host_name", "cld-1"), ("severity", "critical")]);
+        let m = calc(
+            Tree::Public,
+            &sc,
+            None,
+            Some(&firing(std::slice::from_ref(&warn))),
+        );
+        assert_eq!((m.s, m.v, m.c.as_str()), (TileState::Issue, None, "orange"));
+        let m = calc(Tree::Public, &sc, None, Some(&firing(&[warn, crit])));
+        assert_eq!(m.c, "red");
     }
 
     #[test]
