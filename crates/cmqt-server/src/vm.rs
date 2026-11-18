@@ -1,6 +1,8 @@
 //! Two instant queries against VictoriaMetrics.
 
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -8,6 +10,62 @@ use crate::engine::{Alert, Firing, Samples};
 
 pub const TILE_QUERY: &str = "corbet:tile:value";
 pub const ALERT_QUERY: &str = r#"ALERTS{alertstate="firing"}"#;
+
+// Charter D86: a warning colours a tile (orange) only once it has lasted. "Lasting" = the alert is
+// firing in at least LASTING_SHARE of the LASTING_STEP steps of the last LASTING_WINDOW. A share, not
+// "continuous": vmalert has no state restore, so every restart interrupts an alert for its `for`.
+pub const LASTING_WINDOW: &str = "6h";
+pub const LASTING_STEP: &str = "5m";
+/// 0.9 of the 72 steps in 6 h / 5 m, rounded up: 65.
+pub const LASTING_STEPS_MIN: u32 = 65;
+/// The lasting query is refreshed at most this often (the box is an e2-micro).
+const LASTING_REFRESH: Duration = Duration::from_secs(60);
+
+/// The query for warnings that have lasted (criticals and attention rules are excluded).
+pub fn lasting_query() -> String {
+    format!(
+        r#"count_over_time(ALERTS{{alertstate="firing",severity!="critical",kind!="attention"}}[{LASTING_WINDOW}:{LASTING_STEP}]) >= {LASTING_STEPS_MIN}"#
+    )
+}
+
+type LabelSet = BTreeMap<String, String>;
+
+/// The last good lasting result and when it was fetched; `None` until one succeeded.
+static LASTING_CACHE: Mutex<Option<(Instant, Vec<LabelSet>)>> = Mutex::new(None);
+
+/// Labels without `__name__` (the rollup drops it, the raw series keeps it).
+fn label_set(metric: &Value) -> Option<LabelSet> {
+    Some(
+        metric
+            .as_object()?
+            .iter()
+            .filter(|(k, _)| k.as_str() != "__name__")
+            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+            .collect(),
+    )
+}
+
+/// The lasting warnings, cached for a minute; a failed query keeps the last good result,
+/// and with none yet there are no lasting warnings (fail quiet).
+fn lasting(agent: &ureq::Agent, base: &str) -> Vec<LabelSet> {
+    let mut cache = LASTING_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, v)) = cache.as_ref()
+        && at.elapsed() < LASTING_REFRESH
+    {
+        return v.clone();
+    }
+    match instant(agent, base, &lasting_query()) {
+        Ok(r) => {
+            let v: Vec<LabelSet> = r.iter().filter_map(|x| label_set(&x["metric"])).collect();
+            *cache = Some((Instant::now(), v.clone()));
+            v
+        }
+        Err(e) => {
+            eprintln!("cmqt-server: lasting query: {e}");
+            cache.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+        }
+    }
+}
 
 /// Run a blocking instant query and return the `data.result` array.
 fn instant(agent: &ureq::Agent, base: &str, query: &str) -> Result<Vec<Value>, String> {
@@ -79,22 +137,23 @@ pub fn samples_from(result: &[Value]) -> Samples {
     s
 }
 
-pub fn firing_from(result: &[Value]) -> Firing {
+/// `lasting`: label sets (without `__name__`) of the warnings that have lasted (D86).
+pub fn firing_from(result: &[Value], lasting: &[LabelSet]) -> Firing {
     let alerts = result
         .iter()
         .filter_map(|r| {
-            let labels = r["metric"]
-                .as_object()?
-                .iter()
-                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-                .collect();
-            Some(Alert { labels })
+            let labels = label_set(&r["metric"])?;
+            let is_lasting = lasting.contains(&labels);
+            Some(Alert {
+                labels,
+                lasting: is_lasting,
+            })
         })
         .collect();
     Firing { alerts }
 }
 
-/// Both queries must succeed, otherwise the whole evaluation counts as
+/// The tile and alert queries must succeed, otherwise the whole evaluation counts as
 /// "VictoriaMetrics unreachable" (tiles become `unknown`).
 pub fn fetch(base: &str) -> Result<(Samples, Firing), String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -103,7 +162,8 @@ pub fn fetch(base: &str) -> Result<(Samples, Firing), String> {
         .into();
     let tiles = instant(&agent, base, TILE_QUERY)?;
     let alerts = instant(&agent, base, ALERT_QUERY)?;
-    Ok((samples_from(&tiles), firing_from(&alerts)))
+    let lasting = lasting(&agent, base);
+    Ok((samples_from(&tiles), firing_from(&alerts, &lasting)))
 }
 
 /// The configured pipeline check: `Ok(true)` when its result holds any series.
@@ -158,8 +218,27 @@ mod tests {
         let r = vec![
             json!({"metric":{"alertname":"DeviceDown","host_name":"srv","alertstate":"firing"},"value":[1,"1"]}),
         ];
-        let f = firing_from(&r);
+        let f = firing_from(&r, &[]);
+        assert!(!f.alerts[0].lasting);
         assert_eq!(f.alerts[0].labels["host_name"], "srv");
         assert_eq!(f.alerts[0].labels["alertname"], "DeviceDown");
+    }
+
+    #[test]
+    fn lasting_match_ignores_name_and_missing_result_is_quiet() {
+        let r = vec![
+            json!({"metric":{"__name__":"ALERTS","alertname":"W","alertstate":"firing","host_name":"srv"},"value":[1,"1"]}),
+            json!({"metric":{"__name__":"ALERTS","alertname":"S","alertstate":"firing","host_name":"srv"},"value":[1,"1"]}),
+        ];
+        let rollup = json!({"alertname":"W","alertstate":"firing","host_name":"srv"});
+        let l = vec![label_set(&rollup).unwrap()];
+        let f = firing_from(&r, &l);
+        assert!(f.alerts[0].lasting && !f.alerts[1].lasting);
+        assert!(firing_from(&r, &[]).alerts.iter().all(|a| !a.lasting));
+    }
+
+    #[test]
+    fn lasting_query_uses_constants() {
+        assert!(lasting_query().contains("[6h:5m]) >= 65"));
     }
 }

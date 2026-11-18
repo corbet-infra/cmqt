@@ -134,6 +134,8 @@ struct VmState {
     no_tiles: bool,
     /// Firing alerts: `(alertname, [(label, value)])`.
     firing: Vec<(String, Vec<(String, String)>)>,
+    /// D86: the `count_over_time` query answers with the firing list (every warning has lasted) or with nothing.
+    lasting: bool,
 }
 
 impl Vm {
@@ -145,6 +147,7 @@ impl Vm {
             fail: false,
             no_tiles: false,
             firing: vec![],
+            lasting: false,
         }));
         let st = state.clone();
         std::thread::spawn(move || {
@@ -168,6 +171,7 @@ impl Vm {
                     let r: Vec<Value> = s
                         .firing
                         .iter()
+                        .filter(|_| s.lasting || !line.contains("count_over_time"))
                         .map(|(a, labels)| {
                             let mut m = json!({"alertname":a,"alertstate":"firing"});
                             for (k, v) in labels {
@@ -360,6 +364,7 @@ async fn topics_retention_and_public_isolation() {
     // archlxc is internal-only (home site; alive by its heartbeat); fra-0 is public (Frankfurt site). Alerts carry the site CODE
     // (cprm), which no scope uses: tiles match by host_name. cld-0 has only an attention rule (never an issue); fra-1 a rule ported
     // from Vultr that carries host_name (an issue of the device, though no tile names it).
+    vm.state.lock().unwrap().lasting = true; // D86: these warnings have lasted, so they colour
     vm.state.lock().unwrap().firing = vec![
         alert(
             "DeviceHeartbeatLate",
@@ -708,6 +713,27 @@ async fn victoriametrics_down_gives_unknown_but_stays_online() {
             .is_some_and(|m| m.payload.get("degraded").is_none())
     })
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_warning_is_no_issue() {
+    let dir = scratch("short");
+    let (p, mp) = (free_port(), free_port());
+    let broker = Broker::start(&dir, p, mp);
+    let vm = Vm::start();
+    // D86: firing, but the lasting query returns nothing: the warning does not colour and is no issue
+    vm.state.lock().unwrap().firing = vec![alert(
+        "DeviceHeartbeatLate",
+        &[("host_name", "archlxc"), ("site", "zrh.own")],
+    )];
+    let _server = Server::start(&dir, broker.port, &vm, 1, "");
+    let w = Watcher::new(broker.port, "internal/#").await;
+    w.wait_for("home tile", |w| w.last("internal/overview/home").is_some())
+        .await;
+    assert_ne!(
+        w.last("internal/overview/home").unwrap().payload["s"],
+        "issue"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -21,12 +21,16 @@ Contract: `corbet.obs` contracts v1 (§1 generation, §3 dashboards, §5 MQTT,
 ## What the server does
 
 Every `interval_s` it re-reads the manifest (a new generation replaces the
-board, a broken one is rejected and the old one keeps running), runs two
-instant queries (`corbet:tile:value`, `ALERTS{alertstate="firing"}`), and per
+board, a broken one is rejected and the old one keeps running), runs
+instant queries (`corbet:tile:value`, `ALERTS{alertstate="firing"}`, plus a
+once-a-minute cached rollup of the long-lasting warnings), and per
 tile computes `v`, `d` (unit and decimals), `c` (threshold colour) and `s`:
 
 * `issue`: one of the panel's `corbet.alerts` fires with the panel's `corbet.scope` labels (`*` in `alerts`: any alert name);
-  an attention rule (`kind="attention"`) is never an issue, not on a tile and not on a topology node
+  an attention rule (`kind="attention"`) is never an issue, not on a tile and not on a topology node.
+  Charter D86: a critical alert is an issue and red; a warning (or an alert without severity) is an issue, orange,
+  only once it has lasted (firing in at least 65 of the 72 five-minute steps of the last 6 h); a shorter warning
+  is no issue and does not colour. If the lasting query fails or has never succeeded, no warning counts as lasting.
 * `greyed`: greyed screens, never queried
 * `unknown`: no value, or VictoriaMetrics unreachable (then `_online` stays `online`, with `degraded`)
 

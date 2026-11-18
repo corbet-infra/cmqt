@@ -110,7 +110,7 @@ export function colourClass(c: string): string {
   return KNOWN_COLOURS.has(base) ? `c-${base}` : "c-none";
 }
 
-/** An issue is orange when the server says so (warning-only alerts), red otherwise (also for old servers sending no colour). */
+/** An issue is orange when the server says so (a long-lasting warning and no critical, D86), red otherwise (also for old servers sending no colour). */
 export function issueOrange(state: string, c: string | undefined): boolean {
   return state === "issue" && c === "orange";
 }

@@ -33,16 +33,43 @@ impl Samples {
 #[derive(Debug, Default, Clone)]
 pub struct Alert {
     pub labels: BTreeMap<String, String>,
+    /// A warning that has lasted long enough to colour (charter D86, see `vm::LASTING_*`). Set by `vm`.
+    pub lasting: bool,
 }
 
 impl Alert {
+    /// A firing alert that has already lasted (so a warning colours); use `short()` for a fresh one.
     pub fn new(name: &str, labels: &[(&str, &str)]) -> Alert {
         let mut l: BTreeMap<String, String> = labels
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         l.insert("alertname".into(), name.into());
-        Alert { labels: l }
+        Alert {
+            labels: l,
+            lasting: true,
+        }
+    }
+
+    /// The same alert, not yet lasting (a short warning).
+    pub fn short(mut self) -> Alert {
+        self.lasting = false;
+        self
+    }
+
+    /// D86: the severity this alert contributes to a tile colour and to "is an issue".
+    /// Attention never counts; a critical is red; a warning (also one without a severity label)
+    /// counts only once it has lasted; a short warning is no issue and has no colour.
+    pub fn colouring(&self) -> Option<Severity> {
+        if self.is_attention() {
+            None
+        } else if self.labels.get("severity").is_some_and(|s| s == "critical") {
+            Some(Severity::Critical)
+        } else if self.lasting {
+            Some(Severity::Warning)
+        } else {
+            None
+        }
     }
 }
 
@@ -88,7 +115,7 @@ impl Firing {
     }
 
     /// The worst severity among the alerts `matches` would accept (`None` when none match).
-    /// An alert without a `severity="critical"` label counts as a warning.
+    /// Only colouring alerts count (D86: criticals and long-lasting warnings).
     pub fn worst_severity(
         &self,
         names: &[String],
@@ -101,21 +128,14 @@ impl Firing {
         self.alerts
             .iter()
             .filter(|a| {
-                !a.is_attention()
-                    && a.labels
-                        .get("alertname")
-                        .is_some_and(|n| any || names.contains(n))
+                a.labels
+                    .get("alertname")
+                    .is_some_and(|n| any || names.contains(n))
                     && scope
                         .iter()
                         .all(|(k, vals)| a.labels.get(k).is_some_and(|v| vals.contains(v)))
             })
-            .map(|a| {
-                if a.labels.get("severity").is_some_and(|s| s == "critical") {
-                    Severity::Critical
-                } else {
-                    Severity::Warning
-                }
-            })
+            .filter_map(Alert::colouring)
             .max()
     }
 
@@ -128,14 +148,8 @@ impl Firing {
     pub fn device_worst_severity(&self, device: &str) -> Option<Severity> {
         self.alerts
             .iter()
-            .filter(|a| !a.is_attention() && a.labels.get("host_name").is_some_and(|h| h == device))
-            .map(|a| {
-                if a.labels.get("severity").is_some_and(|s| s == "critical") {
-                    Severity::Critical
-                } else {
-                    Severity::Warning
-                }
-            })
+            .filter(|a| a.labels.get("host_name").is_some_and(|h| h == device))
+            .filter_map(Alert::colouring)
             .max()
     }
 }
@@ -1181,5 +1195,36 @@ mod tests {
             f.worst_severity(&["A".to_string()], &none),
             Some(Severity::Warning)
         );
+    }
+
+    #[test]
+    fn d86_short_warning_is_no_issue_lasting_warning_is_orange_critical_is_red() {
+        let none = BTreeMap::new();
+        let n = ["A".to_string()];
+        let w = |a: Alert| Firing { alerts: vec![a] };
+        let short = Alert::new("A", &[("host_name", "srv")]).short();
+        assert_eq!(w(short.clone()).worst_severity(&n, &none), None);
+        assert!(!w(short.clone()).matches(&n, &none));
+        assert_eq!(w(short.clone()).device_worst_severity("srv"), None);
+        let long = Alert::new("A", &[("host_name", "srv")]);
+        assert_eq!(
+            w(long.clone()).worst_severity(&n, &none),
+            Some(Severity::Warning)
+        );
+        assert_eq!(
+            w(long.clone()).device_worst_severity("srv"),
+            Some(Severity::Warning)
+        );
+        let crit = Alert::new("A", &[("host_name", "srv"), ("severity", "critical")]).short();
+        assert_eq!(
+            w(crit.clone()).worst_severity(&n, &none),
+            Some(Severity::Critical)
+        );
+        let both = Firing {
+            alerts: vec![long, crit],
+        };
+        assert_eq!(both.worst_severity(&n, &none), Some(Severity::Critical));
+        let att = Alert::new("A", &[("host_name", "srv"), ("kind", "attention")]);
+        assert_eq!(w(att).worst_severity(&n, &none), None);
     }
 }
