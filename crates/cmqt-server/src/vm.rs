@@ -12,8 +12,8 @@ pub const TILE_QUERY: &str = "corbet:tile:value";
 pub const ALERT_QUERY: &str = r#"ALERTS{alertstate="firing"}"#;
 
 /// Charter D86: a warning colours a tile (orange) only once it has lasted. "Lasting" is defined ONCE, by the box's
-/// recording rule `corbet:warning_lasting` (modules/observability/box.nix in infra): the warning is firing in at
-/// least 90 % of the 5-minute steps of the last 6 h. The recorded series keeps the `ALERTS` labels.
+/// recording rule `corbet:warning_lasting` (modules/observability/box.nix in infra); the rule decides what counts as
+/// long enough. The recorded series keeps the `ALERTS` labels.
 pub const LASTING_SERIES: &str = "corbet:warning_lasting";
 /// The lasting series is refreshed at most this often (the box is an e2-micro).
 const LASTING_REFRESH: Duration = Duration::from_secs(60);

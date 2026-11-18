@@ -29,7 +29,7 @@ tile computes `v`, `d` (unit and decimals), `c` (threshold colour; a tile with `
 * `issue`: one of the panel's `corbet.alerts` fires with the panel's `corbet.scope` labels (`*` in `alerts`: any alert name);
   an attention rule (`kind="attention"`) is never an issue, not on a tile and not on a topology node.
   Charter D86: a critical alert is an issue and red; a warning (or an alert without severity) is an issue, orange,
-  only once it has lasted (recorded by the box as `corbet:warning_lasting`: firing in at least 65 of the 72 five-minute steps of the last 6 h); a shorter warning
+  only once it has lasted (lasting as defined by the box's recording rule `corbet:warning_lasting`); a warning that has not lasted
   is no issue and does not colour. If the lasting query fails or has never succeeded, no warning counts as lasting.
 * `greyed`: greyed screens, never queried
 * `unknown`: no value, or VictoriaMetrics unreachable (then `_online` stays `online`, with `degraded`)
