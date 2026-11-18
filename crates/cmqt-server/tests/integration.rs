@@ -468,10 +468,10 @@ async fn topics_retention_and_public_isolation() {
         (pub_home["d"].as_str(), pub_home["s"].as_str()),
         (Some("OK"), Some("ok"))
     );
-    let pub_fra = all.last("public/overview/fra_brh").unwrap().payload;
+    let pub_fra = all.last("public/overview/fra_brh").unwrap().payload; // the fixture alert has no severity label: a warning, so orange
     assert_eq!(
         (pub_fra["d"].as_str(), pub_fra["c"].as_str()),
-        (Some("Issue"), Some("red"))
+        (Some("Issue"), Some("orange"))
     );
     let pub_ram = all.last("public/srv/ram").unwrap().payload;
     assert!(pub_ram["v"].is_null());
