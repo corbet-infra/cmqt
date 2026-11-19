@@ -9,7 +9,8 @@
       "scheduler": "forgejo",
       "checks": [
         "rust",
-        "native"
+        "native",
+        "portable-paths"
       ],
       "workflow": "ci",
       "command": [
