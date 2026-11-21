@@ -227,3 +227,177 @@ mod tests {
         assert!(firing_from(&r, &[]).alerts.iter().all(|a| !a.lasting));
     }
 }
+
+/// The kiosk's system feed (cksk's host-feed schema, built from the box's `corbet:cksk_*` recordings): link rates and pool aggregates of srv.
+/// Only what the recordings have: an interface or pool without data is left out, a field without data is absent (`speed_bps`, `util_pct`) or null.
+/// `updated_at` is added by the caller, so the fingerprint of a document does not change with the clock.
+pub const FEED_QUERY: &str = r#"{__name__=~"corbet:cksk_.*"}"#;
+
+pub fn system_feed(base: &str) -> Result<Value, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+    Ok(feed_from(&instant(&agent, base, FEED_QUERY)?))
+}
+
+fn sample(r: &Value) -> Option<f64> {
+    r["value"][1]
+        .as_str()?
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+/// Three significant figures: a rate that wobbles in the fifth digit must not be a new document (every one costs the box egress).
+fn coarse(v: f64) -> f64 {
+    if v == 0.0 {
+        return 0.0;
+    }
+    let scale = 10f64.powi(v.abs().log10().floor() as i32 - 2);
+    (v / scale).round() * scale
+}
+
+pub fn feed_from(result: &[Value]) -> Value {
+    let mut net: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut pools: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    for r in result {
+        let (Some(name), Some(v)) = (r["metric"]["__name__"].as_str(), sample(r)) else {
+            continue;
+        };
+        let m = &r["metric"];
+        match name {
+            "corbet:cksk_net_rx_bps"
+            | "corbet:cksk_net_tx_bps"
+            | "corbet:cksk_net_speed_bps"
+            | "corbet:cksk_net_up" => {
+                let Some(iface) = m["iface"].as_str() else {
+                    continue;
+                };
+                let e = net.entry(iface.to_string()).or_default();
+                match name {
+                    "corbet:cksk_net_rx_bps" => e.insert("rx_bps".into(), coarse(v).into()),
+                    "corbet:cksk_net_tx_bps" => e.insert("tx_bps".into(), coarse(v).into()),
+                    "corbet:cksk_net_speed_bps" => e.insert("speed_bps".into(), v.round().into()),
+                    _ => e.insert("state".into(), if v >= 1.0 { "up" } else { "down" }.into()),
+                };
+            }
+            _ => {
+                let Some(pool) = m["pool"].as_str() else {
+                    continue;
+                };
+                let e = pools.entry(pool.to_string()).or_default();
+                match name {
+                    "corbet:cksk_pool_health" => {
+                        if let Some(h) = m["health"].as_str() {
+                            e.insert("health".into(), h.to_uppercase().into());
+                        }
+                    }
+                    "corbet:cksk_pool_used_pct" => {
+                        e.insert("used_pct".into(), ((v * 10.0).round() / 10.0).into());
+                    }
+                    "corbet:cksk_pool_read_bps" => {
+                        e.insert("read_bps".into(), coarse(v).into());
+                    }
+                    "corbet:cksk_pool_write_bps" => {
+                        e.insert("write_bps".into(), coarse(v).into());
+                    }
+                    "corbet:cksk_pool_util_pct" => {
+                        e.insert("util_pct".into(), v.round().into());
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let net: Vec<Value> = net
+        .into_iter()
+        .filter(|(_, e)| e.contains_key("rx_bps") && e.contains_key("tx_bps"))
+        .map(|(iface, mut e)| {
+            e.insert("iface".into(), iface.into());
+            e.entry("state").or_insert_with(|| "up".into());
+            Value::Object(e)
+        })
+        .collect();
+    let pools: Vec<Value> = pools
+        .into_iter()
+        .map(|(name, mut e)| {
+            e.insert("name".into(), name.into());
+            e.entry("health").or_insert_with(|| "UNKNOWN".into());
+            e.entry("read_bps").or_insert(0.0.into());
+            e.entry("write_bps").or_insert(0.0.into());
+            Value::Object(e)
+        })
+        .collect();
+    serde_json::json!({ "net": net, "pools": pools })
+}
+
+#[cfg(test)]
+mod feed_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn s(name: &str, labels: Value, v: &str) -> Value {
+        let mut m = labels;
+        m["__name__"] = name.into();
+        json!({"metric": m, "value": [0, v]})
+    }
+
+    #[test]
+    fn builds_the_hosts_feed_schema_from_the_recordings() {
+        let r = vec![
+            s(
+                "corbet:cksk_net_rx_bps",
+                json!({"iface":"bond0"}),
+                "123456.7",
+            ),
+            s("corbet:cksk_net_tx_bps", json!({"iface":"bond0"}), "0"),
+            s(
+                "corbet:cksk_net_speed_bps",
+                json!({"iface":"bond0"}),
+                "2000000000",
+            ),
+            s("corbet:cksk_net_up", json!({"iface":"bond0"}), "1"),
+            s("corbet:cksk_net_rx_bps", json!({"iface":"wt0"}), "5000"),
+            s("corbet:cksk_net_tx_bps", json!({"iface":"wt0"}), "6000"),
+            s("corbet:cksk_net_up", json!({"iface":"wt0"}), "0"),
+            s(
+                "corbet:cksk_pool_health",
+                json!({"pool":"solid","health":"online"}),
+                "1",
+            ),
+            s(
+                "corbet:cksk_pool_used_pct",
+                json!({"pool":"solid"}),
+                "86.789",
+            ),
+            s(
+                "corbet:cksk_pool_read_bps",
+                json!({"pool":"solid"}),
+                "1234567",
+            ),
+            s("corbet:cksk_pool_util_pct", json!({"pool":"solid"}), "12.4"),
+        ];
+        let f = feed_from(&r);
+        assert_eq!(
+            f["net"][0],
+            json!({"iface":"bond0","rx_bps":123000.0,"tx_bps":0.0,"speed_bps":2000000000.0,"state":"up"})
+        );
+        assert_eq!(f["net"][1]["state"], "down");
+        assert!(f["net"][1].get("speed_bps").is_none());
+        assert_eq!(f["pools"][0]["name"], "solid");
+        assert_eq!(f["pools"][0]["health"], "ONLINE");
+        assert_eq!(f["pools"][0]["used_pct"], 86.8);
+        assert_eq!(f["pools"][0]["read_bps"], 1230000.0);
+        assert_eq!(f["pools"][0]["write_bps"], 0.0);
+        assert_eq!(f["pools"][0]["util_pct"], 12.0);
+        assert!(f["pools"][0].get("temp_c").is_none());
+    }
+
+    #[test]
+    fn an_interface_without_rates_and_a_wobble_in_the_fifth_digit() {
+        let r = vec![s("corbet:cksk_net_up", json!({"iface":"br0"}), "1")];
+        assert_eq!(feed_from(&r)["net"], json!([]));
+        assert_eq!(coarse(123_449.0), coarse(123_001.0));
+    }
+}

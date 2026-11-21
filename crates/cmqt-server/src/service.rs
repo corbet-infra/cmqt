@@ -299,6 +299,12 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     // VictoriaMetrics is asked every 15 s (local, free), but a report goes out only when the set CHANGED (and once after every (re)connect): the box pays for every
     // message. The relay must not treat silence as "nothing is firing" (the heartbeat is `internal/_online`, every 120 s).
     let mut last_focus: Option<(String, u64)> = None;
+    // The kiosk's system feed (cksk, owner 2026-11-21: it runs off the relay, not a file on srv): link rates and pool aggregates as ONE retained document
+    // `internal/srv/_system` in the old host feed's schema. Every 30 s the box is asked; it is published only when the document CHANGED (and once after every
+    // (re)connect), because the box pays for every message (egress budget, D50). Clients ignore topics whose last segment starts with `_`; liveness is `_online`.
+    let mut last_feed: Option<(String, u64)> = None;
+    let mut feed = tokio::time::interval(Duration::from_secs(30));
+    feed.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut focus = tokio::time::interval(Duration::from_secs(15));
     focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -316,6 +322,25 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                     {
                         link.publish_live("_focus", p);
                         last_focus = Some((key, connects));
+                    }
+                }
+                continue;
+            }
+            _ = feed.tick() => {
+                let url = cfg.victoria_url.clone();
+                if let Ok(Ok(doc)) = tokio::task::spawn_blocking(move || vm::system_feed(&url)).await
+                    && doc["net"].as_array().is_some_and(|a| !a.is_empty())
+                    && let Some(link) = links.iter().find(|l| l.tree.name() == "internal")
+                {
+                    let connects = link.connects.load(Ordering::SeqCst);
+                    let key = doc.to_string();
+                    if last_feed.as_ref() != Some(&(key.clone(), connects)) {
+                        let mut full = doc;
+                        full["updated_at"] = now_s().into();
+                        if let Ok(p) = serde_json::to_vec(&full) {
+                            link.publish("srv/_system", p);
+                            last_feed = Some((key, connects));
+                        }
                     }
                 }
                 continue;
