@@ -302,6 +302,9 @@ pub fn feed_from(result: &[Value]) -> Value {
                     "corbet:cksk_pool_write_bps" => {
                         e.insert("write_bps".into(), coarse(v).into());
                     }
+                    "corbet:cksk_pool_temp_c" => {
+                        e.insert("temp_c".into(), ((v * 10.0).round() / 10.0).into());
+                    }
                     "corbet:cksk_pool_util_pct" => {
                         e.insert("util_pct".into(), v.round().into());
                     }
@@ -377,6 +380,7 @@ mod feed_tests {
                 "1234567",
             ),
             s("corbet:cksk_pool_util_pct", json!({"pool":"solid"}), "12.4"),
+            s("corbet:cksk_pool_temp_c", json!({"pool":"solid"}), "41.04"),
         ];
         let f = feed_from(&r);
         assert_eq!(
@@ -391,7 +395,7 @@ mod feed_tests {
         assert_eq!(f["pools"][0]["read_bps"], 1230000.0);
         assert_eq!(f["pools"][0]["write_bps"], 0.0);
         assert_eq!(f["pools"][0]["util_pct"], 12.0);
-        assert!(f["pools"][0].get("temp_c").is_none());
+        assert_eq!(f["pools"][0]["temp_c"], 41.0);
     }
 
     #[test]
