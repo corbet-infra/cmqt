@@ -71,19 +71,21 @@ export interface HostInfo {
 
 const SCREEN_NAME = /^[a-z0-9][a-z0-9.-]*$/;
 
-/** `status.corbet.<ch|internal>/<screen>`; the bare path is the overview. */
-export function parseHost(hostname: string, pathname = "/"): HostInfo | null {
-  const m = /^status\.corbet\.(ch|internal)$/.exec(hostname.toLowerCase());
+/** `<screen>.status.corbet.<ch|internal>`: one name per screen (infra charter B1/B2, Yves 2026-11-14: a sub-name, never a path); the
+ * bare `status.corbet.<tld>` is the overview. A screen name may hold dots (`k8s.fra.brh`), each a label of the host name. */
+export function parseHost(hostname: string): HostInfo | null {
+  const m = /^(?:(.+)\.)?status\.corbet\.(ch|internal)$/.exec(hostname.toLowerCase());
   if (!m) return null;
-  const screen = pathname.replace(/^\/+|\/+$/g, "") || "overview";
+  const screen = m[1] ?? "overview";
+  if (screen === "overview" && m[1] !== undefined) return null;
   if (!SCREEN_NAME.test(screen)) return null;
-  return { screen, tld: m[1] as Tld };
+  return { screen, tld: m[2] as Tld };
 }
 
-/** URL of another screen on the same door (a path); null for names that are not screens. */
-export function screenUrl(screen: string, _tld: Tld): string | null {
+/** URL of another screen on the same door (its own host name); null for names that are not screens. */
+export function screenUrl(screen: string, tld: Tld): string | null {
   if (!SCREEN_NAME.test(screen)) return null;
-  return screen === "overview" ? "/" : `/${screen}`;
+  return screen === "overview" ? `https://status.corbet.${tld}/` : `https://${screen}.status.corbet.${tld}/`;
 }
 
 export type Freshness = "fresh" | "unreachable" | "updating";

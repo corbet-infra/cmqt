@@ -4,18 +4,21 @@ import { test } from "node:test";
 import { colourClass, issueOrange, freshness, parseHost, screenUrl, stackOrder } from "./logic.ts";
 import { layoutTopology } from "./topology.ts";
 
-test("screen comes from the path", () => {
-  assert.deepEqual(parseHost("status.corbet.ch", "/"), { screen: "overview", tld: "ch" });
-  assert.deepEqual(parseHost("status.corbet.internal", "/fra-0"), { screen: "fra-0", tld: "internal" });
-  assert.deepEqual(parseHost("status.corbet.ch", "/site.fra.brh/"), { screen: "site.fra.brh", tld: "ch" });
-  assert.equal(parseHost("example.com", "/"), null);
-  assert.equal(parseHost("evil.status.corbet.ch", "/"), null);
-  assert.equal(parseHost("status.corbet.ch", "/a/b"), null);
+test("screen comes from the host name, never from a path", () => {
+  assert.deepEqual(parseHost("status.corbet.ch"), { screen: "overview", tld: "ch" });
+  assert.deepEqual(parseHost("fra-0.status.corbet.internal"), { screen: "fra-0", tld: "internal" });
+  assert.deepEqual(parseHost("k8s.fra.brh.status.corbet.ch"), { screen: "k8s.fra.brh", tld: "ch" });
+  assert.deepEqual(parseHost("SRV.Status.Corbet.CH"), { screen: "srv", tld: "ch" });
+  assert.equal(parseHost("example.com"), null);
+  assert.equal(parseHost("status.corbet.ch.evil.com"), null);
+  assert.equal(parseHost("overview.status.corbet.ch"), null, "the overview is the bare name only");
+  assert.equal(parseHost("-x.status.corbet.ch"), null);
 });
 
-test("links are paths on the same door and never from odd names", () => {
-  assert.equal(screenUrl("srv", "ch"), "/srv");
-  assert.equal(screenUrl("overview", "internal"), "/");
+test("links are the other screen's own host name and never from odd names", () => {
+  assert.equal(screenUrl("srv", "ch"), "https://srv.status.corbet.ch/");
+  assert.equal(screenUrl("k8s.fra.brh", "internal"), "https://k8s.fra.brh.status.corbet.internal/");
+  assert.equal(screenUrl("overview", "internal"), "https://status.corbet.internal/");
   assert.equal(screenUrl("javascript:alert(1)", "ch"), null);
   assert.equal(screenUrl("a/b", "ch"), null);
 });
