@@ -42,6 +42,8 @@ pub struct Config {
     pub datagram_queue: Option<String>,
     /// Box-silence watcher (HTTP mode): MQTT over WebSocket plus ntfy.
     pub watch: Option<crate::watch::Config>,
+    /// The maintenance marker as retained MQTT topics for the status pages (a login with write rights on them).
+    pub maintenance_mqtt: Option<crate::maintpub::Config>,
     /// History cache cap in MiB (0 = off) and the file holding the `screen` password that guards
     /// `/hist/api/v1/query_range` (HTTP Basic, user `screen`).
     /// Optional hard ceiling for the history cache in MiB (0 = none). The cache is on whenever

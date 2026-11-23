@@ -353,6 +353,9 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
     if let Some(w) = cfg.watch.clone() {
         crate::watch::spawn(w, focus.clone())?;
     }
+    if let Some(m) = cfg.maintenance_mqtt.clone() {
+        crate::maintpub::spawn(m)?;
+    }
     // Governors (D76), every 5 seconds: CPU share over a 30 s window paces ingest; the history cache
     // gets the RAM that is left below the total target. Every 5 minutes both go into the log
     // together with this process's resident memory and its peak.
@@ -704,7 +707,7 @@ pub fn maintenance() -> Option<(String, i64)> {
     MAINT.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn maint_json() -> String {
+pub(crate) fn maint_json() -> String {
     match maintenance() {
         Some((r, s)) => {
             serde_json::json!({"maintenance": {"reason": r, "since": s as f64 / 1000.0}})
@@ -716,6 +719,7 @@ fn maint_json() -> String {
 
 fn maint_set(v: Option<(String, i64)>) {
     *MAINT.lock().unwrap_or_else(|e| e.into_inner()) = v.clone();
+    crate::maintpub::changed();
     if let Some(p) = MAINT_FILE.get() {
         let _ = match v {
             Some((r, s)) => {

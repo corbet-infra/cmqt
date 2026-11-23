@@ -200,7 +200,7 @@ fn note_online(degraded: &Degraded, now: Instant, payload: &[u8]) {
     };
 }
 
-fn read_line(path: &str) -> Result<String, String> {
+pub(crate) fn read_line(path: &str) -> Result<String, String> {
     let s = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
     Ok(s.lines().next().unwrap_or("").trim().to_string())
 }

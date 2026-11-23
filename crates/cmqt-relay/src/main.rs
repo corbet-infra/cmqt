@@ -6,6 +6,7 @@ mod govern;
 mod http;
 mod influx;
 mod keep;
+mod maintpub;
 mod metrics;
 mod otlp;
 mod unseal;
