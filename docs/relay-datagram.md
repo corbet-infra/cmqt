@@ -40,9 +40,9 @@ offset  size  field
 
 | Item | Rule |
 |---|---|
-| Sequence space | Log datagrams are sealed by a sealer of their own: the same key, ANOTHER random prefix, its own sequence from 0. They wait in their own queue while metrics overtake them; in the metrics sequence space every waiting fragment would be a gap first and fall out of the 128-wide replay window soon after. The receiver needs nothing for this: it tracks windows per prefix, and `received`, `gap`, `late` and `replays` sum over both streams. A running sender therefore uses TWO prefixes (metrics, logs; the log one appears with its first log datagram), so the receiver's 8 tracked prefixes cover four sender restarts, not eight. |
+| Sequence space | Log datagrams are sealed by a sealer of their own: the same key, ANOTHER random prefix, its own sequence from 0. They wait in their own queue while metrics overtake them; in the metrics sequence space every waiting fragment would be a gap first and fall out of the 128-wide replay window soon after. The receiver tracks windows per prefix and tells the lanes apart by the version byte: version 4 is accounted in `log_received`, `log_gap`, `log_late` and `log_replays`, and `received`, `gap`, `late` and `replays` stay what they were, the metrics lane alone (the loss alert reads those). A running sender therefore uses TWO prefixes (metrics, logs; the log one appears with its first log datagram), so the receiver's 8 tracked prefixes cover four sender restarts, not eight. |
 | Reassembly | Keyed by (prefix, batch id). With all `count` fragments present the frame is decompressed (limit 256 KiB) and forwarded; the order of arrival does not matter. A batch of one fragment needs no state. |
-| Bounds | At most 256 incomplete batches and 2 MiB held (fragment bytes plus the slots of each batch); past either, the oldest incomplete batches are dropped. A batch whose first fragment is 10 s old is dropped. The age is checked when a datagram arrives, not by a timer. A fragment arriving after its batch was dropped starts a new incomplete batch, which ages out as well (it is counted again). |
+| Bounds | At most 256 incomplete batches and 2 MiB held (fragment bytes plus the slots of each batch); past either, the oldest incomplete batches are dropped. A batch whose first fragment is 120 s old is dropped: the bounds are the protection, the age only clears what never completes, and it is long because fragments of one batch arrive far apart when the sender paces logs behind a metrics backlog or with a low `log_rate_pps`. The age is checked when a datagram arrives, not by a timer. A fragment arriving after its batch was dropped starts a new incomplete batch, which ages out as well (it is counted again). |
 | Loss | One lost fragment loses its whole batch (at most 64 KiB of lines). There is no retransmission. |
 | Forwarding | Completed batches are POSTed to `log_forward_url` (VictoriaLogs `/insert/jsonline`) by a second forwarder with the same batching and single retry as the metrics one. At most 64 completed batches wait for it. |
 
@@ -50,7 +50,12 @@ offset  size  field
 
 Log datagrams never share a queue with metrics. With `amqp_url` they go into `log_queue`
 (default `relay_log_datagrams`, capped by `log_queue_max_bytes`, default 64 MiB, oldest dropped
-first); it is declared and drained from the first log request of a process on. The metrics drain
+first); it is declared and drained from the start of the process, like the metrics queue, by a
+task of its own: a log queue that cannot be declared is logged and retried there while metrics
+run, and log requests answer 503 until it exists. A publish into it that is not confirmed within
+10 s also answers 503 (`cmqt_flush_log_queue_timeouts_total`). The fragments of a batch are
+published one after the other and the queue has one consumer, so a started batch is finished
+before the next begins. The metrics drain
 uses the token bucket of `rate_pps` and `burst` exactly as before. The log drain never takes a
 token out of that bucket: it is credited only with tokens the FULL bucket could not hold, at most
 5 at a time, and spends them at no more than `log_rate_pps` (default 100). So metrics are paced
@@ -58,6 +63,9 @@ the same with and without logs, both together stay within `rate_pps` over time, 
 use the whole rate logs wait in their queue. Without `amqp_url` the log request itself waits for
 such tokens, up to 20 s, then answers 503. At most two log requests are handled at once; a third
 gets a 503, so one request thread stays free for metrics.
+
+Known limit: the protobuf decoder refuses a string that is not valid UTF-8, so one record with
+such a string fails its whole request with 400.
 
 Known wart: only POST is the log intake. A GET on `/v1/logs` falls through to the
 discovery routes (`/v1/<device>`), which read `logs` as a device name (403 unless a token
@@ -70,7 +78,7 @@ has that name); `/v1/metrics` is excluded there, `/v1/logs` is not.
 | `_time` | RFC 3339, UTC, nanoseconds: `time_unix_nano`; if 0 `observed_time_unix_nano`; if 0 too, the relay's receive time. |
 | `_msg` | The body as text. An empty body is `""`; the record is kept. |
 | `severity` | `severity_text`, else the OTLP name of `severity_number` (`TRACE` to `FATAL4`); left out when neither is known. |
-| attributes | Every resource attribute and record attribute as a string field, the key as it is. The record wins on a key in both. The keys `_time`, `_msg`, `_stream` and the empty key get the prefix `attr_`; so does an attribute named like a field the same line carries itself (`severity`, `scope`, `trace_id`, `span_id`, `truncated`). |
+| attributes | Every resource attribute and record attribute as a string field, the key as it is. The record wins on a key in both. The keys `_time`, `_msg`, `_stream` and the empty key get the prefix `attr_`; so does an attribute named like a field the same line carries itself (`severity`, `scope`, `trace_id`, `span_id`, `truncated`). The prefix is repeated until no other attribute of the line has that name (`severity` beside `attr_severity` becomes `attr_attr_severity`), so a line never has a key twice. |
 | `scope` | The scope name, when it has one. |
 | `trace_id`, `span_id` | Hex, when not empty. |
 | `truncated` | `"1"` when `_msg` was cut. |
@@ -89,9 +97,10 @@ counted (`cmqt_flush_log_oversize_records_total`).
 | `late` | Accepted out of order after its gap was counted. Net loss = `gap - late`. |
 | `replays` | Authenticated but already seen, or more than 128 behind the newest. Dropped. |
 | `auth_failures`, `malformed` | Bad tag or key; too short or unknown version. Dropped. |
-| `log_fragments`, `log_discarded` | Version 4 datagrams accepted with, or discarded without, `log_forward_url` (both are in `received` too). |
+| `log_received`, `log_gap`, `log_late`, `log_replays`, `log_auth_failures` | The same accounting for version 4 datagrams, apart from the counters above. |
+| `log_discarded` | Version 4 datagrams discarded because no `log_forward_url` is set (they are in `log_received`). |
 | `log_batches` | Batches completed and decompressed. |
-| `log_incomplete_dropped`, `log_bound_dropped` | Incomplete batches dropped after 10 s, or to stay within the bounds. |
+| `log_incomplete_dropped`, `log_bound_dropped` | Incomplete batches dropped after 120 s, or to stay within the bounds. |
 | `log_decompress_failures`, `log_duplicate_fragments`, `log_malformed_fragments` | Completed batch with a bad or oversized frame; fragment index already held; bad fragment header. |
 | `log_forwarded`, `log_forward_errors`, `log_queue_dropped` | Batches VictoriaLogs accepted; given up after one retry; dropped because 64 were already waiting. |
 
