@@ -1,11 +1,11 @@
-# Relay datagram format, versions 1 to 3
+# Relay datagram format, versions 1 to 4
 
 `cmqt flush` (on the relay) sends, `cmqt unseal` (on the box) receives. The
 path is one-way UDP; the box never answers. Everything below is big endian.
 
 ```text
 offset  size  field
-0       1     version, 1 (plaintext line protocol), 2 (one zstd frame) or 3 (one zstd frame with the trained dictionary)
+0       1     version, 1 (plaintext line protocol), 2 (one zstd frame), 3 (one zstd frame with the trained dictionary) or 4 (one fragment of a log batch)
 1       4     sender prefix: random per process start
 5       8     sequence number: 0, 1, 2 ... per prefix, one per datagram
 13      n+16  ChaCha20-Poly1305 ciphertext followed by the 16-byte tag
@@ -19,7 +19,62 @@ offset  size  field
 | Plaintext | InfluxDB line protocol, newline-terminated lines, at most 1100 bytes. A line never splits across datagrams. A datagram is at most 1129 bytes, under the IPv6 minimum MTU of 1280. |
 | Version 2 | The sealed plaintext is ONE complete zstd frame (level 3) of newline-terminated line protocol, filled with as many lines as keep the COMPRESSED size at or below 1100 bytes. Every datagram is compressed on its own: none depends on another, so a lost datagram loses only its own lines. The receiver decompresses with a limit of 256 KiB; a bad or larger frame counts as `malformed`. The sender (HTTP mode of `cmqt flush`) seals version 2; the legacy RabbitMQ consumer mode still seals version 1. A receiver accepts both. |
 | Version 3 | As version 2, but the frame is compressed with the trained dictionary `crates/cmqt-relay/dict/relay-v3.zdict` (64 KiB, zstd dictionary id 3), compiled into both `cmqt flush` and `cmqt unseal`; a frame carries the id, so a receiver without the dictionary counts it `malformed`. The dictionary was trained by `tools/train-relay-dict.py` on 8 MiB of recorded real line protocol (`record_lines` in the flush config). Measured on held-out traffic (dictionary trained on the first 70%, tested on the last 30%): 214610 to 174222 bytes (-18.8%), 210 to 176 datagrams (-16%), compress time -25%. The sender emits version 3 only when `datagram_format = 3` is set in its config (default 2); switch it after the box runs a `cmqt unseal` that accepts 3. A receiver accepts 1, 2 and 3. Retraining changes the dictionary and so needs a new version byte. |
+| Version 4 | One fragment of a LOG batch, see below. Header, key, nonce and AAD are the same; only the plaintext differs. A receiver without `log_forward_url` authenticates and counts it and discards it. |
 | Version | A receiver rejects any version it does not know (`malformed`). A format change bumps the byte. |
+
+## Version 4: log batches in fragments
+
+Metrics lines fit a datagram; a batch of logs does not. The sender (`POST .../v1/logs` on
+`cmqt flush`) turns every log record into one JSON line, collects the lines of a request into
+batches of at most 64 KiB raw (a line never splits across batches), compresses each batch as ONE
+zstd frame (level 3, no dictionary) and cuts the COMPRESSED bytes into fragments. The sealed
+plaintext of a version 4 datagram:
+
+```text
+offset  size  field
+0       4     batch id: a counter per sender process, from a random start
+4       2     index of this fragment in its batch, from 0
+6       2     count of fragments of the batch, 1 to 256
+8       n     the fragment's bytes of the frame, 1 to 1092 (so the plaintext stays at most 1100)
+```
+
+| Item | Rule |
+|---|---|
+| Sequence space | Log datagrams are sealed by a sealer of their own: the same key, ANOTHER random prefix, its own sequence from 0. They wait in their own queue while metrics overtake them; in the metrics sequence space every waiting fragment would be a gap first and fall out of the 128-wide replay window soon after. The receiver needs nothing for this: it tracks windows per prefix, and `received`, `gap`, `late` and `replays` sum over both streams. A running sender uses two of the 8 tracked prefixes. |
+| Reassembly | Keyed by (prefix, batch id). With all `count` fragments present the frame is decompressed (limit 256 KiB) and forwarded; the order of arrival does not matter. A batch of one fragment needs no state. |
+| Bounds | At most 256 incomplete batches and 2 MiB held (fragment bytes plus the slots of each batch); past either, the oldest incomplete batches are dropped. A batch whose first fragment is 10 s old is dropped. The age is checked when a datagram arrives, not by a timer. A fragment arriving after its batch was dropped starts a new incomplete batch, which ages out as well (it is counted again). |
+| Loss | One lost fragment loses its whole batch (at most 64 KiB of lines). There is no retransmission. |
+| Forwarding | Completed batches are POSTed to `log_forward_url` (VictoriaLogs `/insert/jsonline`) by a second forwarder with the same batching and single retry as the metrics one. At most 64 completed batches wait for it. |
+
+### Sending order
+
+Log datagrams never share a queue with metrics. With `amqp_url` they go into `log_queue`
+(default `relay_log_datagrams`, capped by `log_queue_max_bytes`, default 64 MiB, oldest dropped
+first); it is declared and drained from the first log request of a process on. The metrics drain
+uses the token bucket of `rate_pps` and `burst` exactly as before. The log drain never takes a
+token out of that bucket: it is credited only with tokens the FULL bucket could not hold, at most
+5 at a time, and spends them at no more than `log_rate_pps` (default 100). So metrics are paced
+the same with and without logs, both together stay within `rate_pps` over time, and while metrics
+use the whole rate logs wait in their queue. Without `amqp_url` the log request itself waits for
+such tokens, up to 20 s, then answers 503. At most two log requests are handled at once; a third
+gets a 503, so one request thread stays free for metrics.
+
+### JSON line of a log record
+
+| Field | Value |
+|---|---|
+| `_time` | RFC 3339, UTC, nanoseconds: `time_unix_nano`; if 0 `observed_time_unix_nano`; if 0 too, the relay's receive time. |
+| `_msg` | The body as text. An empty body is `""`; the record is kept. |
+| `severity` | `severity_text`, else the OTLP name of `severity_number` (`TRACE` to `FATAL4`); left out when neither is known. |
+| attributes | Every resource attribute and record attribute as a string field, the key as it is. The record wins on a key in both. The keys `_time`, `_msg`, `_stream` and the empty key get the prefix `attr_`; so does an attribute named like a field the same line carries itself (`severity`, `scope`, `trace_id`, `span_id`, `truncated`). |
+| `scope` | The scope name, when it has one. |
+| `trace_id`, `span_id` | Hex, when not empty. |
+| `truncated` | `"1"` when `_msg` was cut. |
+
+Values: a string as it is; bool, int and double printed; bytes as hex; an array or key-value
+list as compact JSON text. A line (newline included) is at most 16 KiB: a longer one has `_msg`
+cut at a character boundary. A record above 16 KiB even with an empty `_msg` is dropped and
+counted (`cmqt_flush_log_oversize_records_total`).
 
 ## Receiver accounting
 
@@ -30,6 +85,11 @@ offset  size  field
 | `late` | Accepted out of order after its gap was counted. Net loss = `gap - late`. |
 | `replays` | Authenticated but already seen, or more than 128 behind the newest. Dropped. |
 | `auth_failures`, `malformed` | Bad tag or key; too short or unknown version. Dropped. |
+| `log_fragments`, `log_discarded` | Version 4 datagrams accepted with, or discarded without, `log_forward_url` (both are in `received` too). |
+| `log_batches` | Batches completed and decompressed. |
+| `log_incomplete_dropped`, `log_bound_dropped` | Incomplete batches dropped after 10 s, or to stay within the bounds. |
+| `log_decompress_failures`, `log_duplicate_fragments`, `log_malformed_fragments` | Completed batch with a bad or oversized frame; fragment index already held; bad fragment header. |
+| `log_forwarded`, `log_forward_errors`, `log_queue_dropped` | Batches VictoriaLogs accepted; given up after one retry; dropped because 64 were already waiting. |
 
 The replay window is 128 sequence numbers per sender prefix; the 8 newest
 prefixes are tracked. Loss while the box is down is the outage itself: UDP
