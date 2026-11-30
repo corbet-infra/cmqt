@@ -59,6 +59,10 @@ use the whole rate logs wait in their queue. Without `amqp_url` the log request 
 such tokens, up to 20 s, then answers 503. At most two log requests are handled at once; a third
 gets a 503, so one request thread stays free for metrics.
 
+Known wart: only POST is the log intake. A GET on `/v1/logs` falls through to the
+discovery routes (`/v1/<device>`), which read `logs` as a device name (403 unless a token
+has that name); `/v1/metrics` is excluded there, `/v1/logs` is not.
+
 ### JSON line of a log record
 
 | Field | Value |
