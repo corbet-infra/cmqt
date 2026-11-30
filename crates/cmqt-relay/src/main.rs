@@ -9,6 +9,7 @@ mod keep;
 mod maintpub;
 mod metrics;
 mod otlp;
+mod reassemble;
 mod unseal;
 mod watch;
 mod wire;

@@ -1,6 +1,8 @@
-//! `cmqt unseal <config.toml>`: UDP/IPv6 in, verified lines to VictoriaMetrics out.
+//! `cmqt unseal <config.toml>`: UDP/IPv6 in, verified lines to VictoriaMetrics out; log batches
+//! (version 4 fragments, reassembled) to VictoriaLogs when `log_forward_url` is set.
 
 use crate::metrics::{self, Counters};
+use crate::reassemble::{Pushed, Reassembler};
 use crate::wire::{self, OpenError, Replay, Verdict};
 use serde::Deserialize;
 use socket2::{Domain, Socket, Type};
@@ -26,6 +28,10 @@ pub struct Config {
     pub batch_bytes: usize,
     #[serde(default = "default_batch_ms")]
     pub batch_ms: u64,
+    /// Where completed log batches (newline-delimited JSON) are POSTed, e.g.
+    /// `http://127.0.0.1:9428/insert/jsonline?_stream_fields=host_name,unit&_msg_field=_msg&_time_field=_time`.
+    /// Unset: log fragments are counted and discarded.
+    pub log_forward_url: Option<String>,
 }
 fn default_rcvbuf() -> usize {
     8 << 20
@@ -77,7 +83,62 @@ pub const COUNTERS: &[(&str, &str)] = &[
         "cmqt_unseal_queue_dropped_total",
         "Datagrams dropped because the forward queue was full.",
     ),
+    (
+        "cmqt_unseal_log_fragments_total",
+        "Log fragments accepted (they are also counted in received).",
+    ),
+    (
+        "cmqt_unseal_log_discarded_total",
+        "Log fragments discarded because no log_forward_url is configured.",
+    ),
+    (
+        "cmqt_unseal_log_malformed_fragments_total",
+        "Authenticated log fragments with a bad fragment header.",
+    ),
+    (
+        "cmqt_unseal_log_duplicate_fragments_total",
+        "Log fragments whose index was already held for their batch.",
+    ),
+    (
+        "cmqt_unseal_log_batches_total",
+        "Log batches completed and decompressed.",
+    ),
+    (
+        "cmqt_unseal_log_incomplete_dropped_total",
+        "Log batches dropped because a fragment was still missing after 10 s.",
+    ),
+    (
+        "cmqt_unseal_log_bound_dropped_total",
+        "Incomplete log batches dropped to stay within 256 batches and 2 MiB.",
+    ),
+    (
+        "cmqt_unseal_log_decompress_failures_total",
+        "Completed log batches whose zstd frame was bad or larger than the limit.",
+    ),
+    (
+        "cmqt_unseal_log_forwarded_total",
+        "Log batches VictoriaLogs accepted.",
+    ),
+    (
+        "cmqt_unseal_log_forward_errors_total",
+        "Log batches that could not be forwarded after one retry.",
+    ),
+    (
+        "cmqt_unseal_log_queue_dropped_total",
+        "Log batches dropped because the log forward queue was full.",
+    ),
 ];
+
+/// Completed log batches waiting for the log forwarder (a batch is at most 64 KiB of lines).
+const LOG_CHANNEL: usize = 64;
+
+/// The log side of the receiver: fragments in, completed batches to the log forwarder.
+#[derive(Default)]
+pub struct Logs {
+    /// `None` without `log_forward_url`: fragments are counted and discarded.
+    pub tx: Option<SyncSender<Vec<u8>>>,
+    pub reassembler: Reassembler,
+}
 
 pub fn run(cfg: Config) -> Result<(), String> {
     let aead = wire::load_key(&cfg.key_file)?;
@@ -117,7 +178,38 @@ pub fn run(cfg: Config) -> Result<(), String> {
         cfg.batch_bytes,
         Duration::from_millis(cfg.batch_ms),
     );
-    std::thread::spawn(move || forwarder(rx, url, max, wait, c));
+    std::thread::spawn(move || {
+        forwarder(
+            rx,
+            url,
+            max,
+            wait,
+            c,
+            "cmqt_unseal_forwarded_total",
+            "cmqt_unseal_forward_errors_total",
+        )
+    });
+    let mut logs = Logs::default();
+    if let Some(url) = cfg.log_forward_url.clone() {
+        let (ltx, lrx) = sync_channel::<Vec<u8>>(LOG_CHANNEL);
+        let (c, max, wait) = (
+            counters.clone(),
+            cfg.batch_bytes,
+            Duration::from_millis(cfg.batch_ms),
+        );
+        std::thread::spawn(move || {
+            forwarder(
+                lrx,
+                url,
+                max,
+                wait,
+                c,
+                "cmqt_unseal_log_forwarded_total",
+                "cmqt_unseal_log_forward_errors_total",
+            )
+        });
+        logs.tx = Some(ltx);
+    }
 
     let mut replay = Replay::default();
     let mut buf = [0u8; 2048];
@@ -129,7 +221,83 @@ pub fn run(cfg: Config) -> Result<(), String> {
                 continue;
             }
         };
-        accept(&aead, &mut replay, &counters, &buf[..n], &tx);
+        accept_any(
+            &aead,
+            &mut replay,
+            &counters,
+            &buf[..n],
+            &tx,
+            &mut logs,
+            Instant::now(),
+        );
+    }
+}
+
+/// Handle one datagram of any version: a log fragment (version 4) goes to the reassembler,
+/// everything else to `accept`. Every datagram also ages out stale incomplete batches.
+pub fn accept_any(
+    aead: &chacha20poly1305::ChaCha20Poly1305,
+    replay: &mut Replay,
+    c: &Counters,
+    d: &[u8],
+    tx: &SyncSender<Vec<u8>>,
+    logs: &mut Logs,
+    now: Instant,
+) {
+    c.add(
+        "cmqt_unseal_log_incomplete_dropped_total",
+        logs.reassembler.expire(now),
+    );
+    if d.first() != Some(&wire::VERSION_LOG_FRAGMENT) {
+        return accept(aead, replay, c, d, tx);
+    }
+    let o = match wire::open_fragment(aead, d) {
+        Err(OpenError::Auth) => return c.add("cmqt_unseal_auth_failures_total", 1),
+        Err(_) => return c.add("cmqt_unseal_malformed_total", 1),
+        Ok(o) => o,
+    };
+    if !account(replay, c, o.prefix, o.seq) {
+        return;
+    }
+    let Some(ltx) = &logs.tx else {
+        return c.add("cmqt_unseal_log_discarded_total", 1);
+    };
+    c.add("cmqt_unseal_log_fragments_total", 1);
+    let (pushed, bound) = logs.reassembler.push(o.prefix, &o.payload, now);
+    c.add("cmqt_unseal_log_bound_dropped_total", bound);
+    match pushed {
+        Pushed::Pending => {}
+        Pushed::Duplicate => c.add("cmqt_unseal_log_duplicate_fragments_total", 1),
+        Pushed::Malformed => c.add("cmqt_unseal_log_malformed_fragments_total", 1),
+        Pushed::Refused => c.add("cmqt_unseal_log_bound_dropped_total", 1),
+        Pushed::Complete(frame) => match zstd::bulk::decompress(&frame, wire::MAX_DECOMPRESSED) {
+            Err(_) => c.add("cmqt_unseal_log_decompress_failures_total", 1),
+            Ok(lines) => {
+                c.add("cmqt_unseal_log_batches_total", 1);
+                if ltx.try_send(lines).is_err() {
+                    c.add("cmqt_unseal_log_queue_dropped_total", 1);
+                }
+            }
+        },
+    }
+}
+
+/// Replay check and the received/gap/late accounting of one authenticated datagram; `false`: a
+/// replay, drop it.
+fn account(replay: &mut Replay, c: &Counters, prefix: u32, seq: u64) -> bool {
+    match replay.check(prefix, seq) {
+        Verdict::Replay => {
+            c.add("cmqt_unseal_replays_total", 1);
+            false
+        }
+        v => {
+            c.add("cmqt_unseal_received_total", 1);
+            match v {
+                Verdict::New { lost } => c.add("cmqt_unseal_gap_total", lost),
+                _ => c.add("cmqt_unseal_late_total", 1),
+            }
+            true
+        }
     }
 }
 
@@ -144,29 +312,24 @@ pub fn accept(
     match wire::open(aead, d) {
         Err(OpenError::Auth) => c.add("cmqt_unseal_auth_failures_total", 1),
         Err(_) => c.add("cmqt_unseal_malformed_total", 1), // short, unknown version, or a bad zstd frame
-        Ok(o) => match replay.check(o.prefix, o.seq) {
-            Verdict::Replay => c.add("cmqt_unseal_replays_total", 1),
-            v => {
-                c.add("cmqt_unseal_received_total", 1);
-                match v {
-                    Verdict::New { lost } => c.add("cmqt_unseal_gap_total", lost),
-                    _ => c.add("cmqt_unseal_late_total", 1),
-                }
-                if tx.try_send(o.payload).is_err() {
-                    c.add("cmqt_unseal_queue_dropped_total", 1);
-                }
+        Ok(o) => {
+            if account(replay, c, o.prefix, o.seq) && tx.try_send(o.payload).is_err() {
+                c.add("cmqt_unseal_queue_dropped_total", 1);
             }
-        },
+        }
     }
 }
 
-/// Collect payloads into one HTTP body and POST it to VictoriaMetrics.
+/// Collect payloads into one HTTP body and POST it to `url` (VictoriaMetrics, or VictoriaLogs for
+/// the log forwarder); `forwarded` and `errors` name the counters of the payloads sent or given up.
 fn forwarder(
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     url: String,
     max: usize,
     wait: Duration,
     c: std::sync::Arc<Counters>,
+    forwarded: &'static str,
+    errors: &'static str,
 ) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -198,14 +361,7 @@ fn forwarder(
                 }
                 agent.post(&url).send(&body[..]).is_ok()
             });
-            c.add(
-                if ok {
-                    "cmqt_unseal_forwarded_total"
-                } else {
-                    "cmqt_unseal_forward_errors_total"
-                },
-                parts,
-            );
+            c.add(if ok { forwarded } else { errors }, parts);
             body.clear();
             parts = 0;
         }
@@ -266,5 +422,223 @@ mod tests {
         accept(&aead(), &mut r, &c, &s.seal_zstd(&bomb), &tx);
         assert_eq!(c.get("cmqt_unseal_malformed_total"), 1);
         assert!(rx.try_recv().is_err());
+    }
+
+    fn key() -> ChaCha20Poly1305 {
+        ChaCha20Poly1305::new_from_slice(&[3u8; 32]).unwrap()
+    }
+
+    /// A log batch as the sender makes it: JSON lines, one zstd frame, sealed fragments.
+    fn sealed_batch(s: &mut Sealer, batch_id: u32, lines: &[u8]) -> Vec<Vec<u8>> {
+        let frame = zstd::bulk::compress(lines, 3).unwrap();
+        let (count, pieces) = wire::fragments(&frame).unwrap();
+        pieces
+            .map(|(i, d)| s.seal_fragment(batch_id, i, count, d))
+            .collect()
+    }
+
+    /// Lines that do not compress away: `n` records with a pseudo-random field.
+    fn lines(n: usize) -> Vec<u8> {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut o = Vec::new();
+        for i in 0..n {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            o.extend_from_slice(
+                format!("{{\"_time\":\"2026-01-01T00:00:00.{i:09}Z\",\"_msg\":\"{x:016x}\"}}\n")
+                    .as_bytes(),
+            );
+        }
+        o
+    }
+
+    struct Rig {
+        c: std::sync::Arc<Counters>,
+        replay: Replay,
+        tx: SyncSender<Vec<u8>>,
+        rx: std::sync::mpsc::Receiver<Vec<u8>>,
+        logs: Logs,
+        lrx: Option<std::sync::mpsc::Receiver<Vec<u8>>>,
+        t0: Instant,
+    }
+    impl Rig {
+        fn new(log_forward: bool) -> Self {
+            let (tx, rx) = sync_channel(64);
+            let mut logs = Logs::default();
+            let lrx = log_forward.then(|| {
+                let (ltx, lrx) = sync_channel(LOG_CHANNEL);
+                logs.tx = Some(ltx);
+                lrx
+            });
+            Rig {
+                c: Counters::new(COUNTERS),
+                replay: Replay::default(),
+                tx,
+                rx,
+                logs,
+                lrx,
+                t0: Instant::now(),
+            }
+        }
+        fn take(&mut self, d: &[u8], after: Duration) {
+            let now = self.t0 + after;
+            accept_any(
+                &key(),
+                &mut self.replay,
+                &self.c,
+                d,
+                &self.tx,
+                &mut self.logs,
+                now,
+            );
+        }
+        fn batches(&self) -> Vec<Vec<u8>> {
+            self.lrx.as_ref().unwrap().try_iter().collect()
+        }
+    }
+
+    #[test]
+    fn log_batches_of_one_and_of_many_fragments_arrive_whole() {
+        let mut s = Sealer::with_prefix(key(), 4);
+        let (small, large) = (lines(3), lines(900));
+        let (a, b) = (
+            sealed_batch(&mut s, 10, &small),
+            sealed_batch(&mut s, 11, &large),
+        );
+        assert_eq!(a.len(), 1);
+        assert!(b.len() >= 8, "{}", b.len());
+        let mut r = Rig::new(true);
+        for d in a.iter().chain(&b) {
+            r.take(d, Duration::ZERO);
+        }
+        assert_eq!(r.batches(), vec![small, large]);
+        let n = (a.len() + b.len()) as u64;
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), n);
+        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), n);
+        assert_eq!(r.c.get("cmqt_unseal_log_batches_total"), 2);
+        assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0);
+        // Nothing of it reached the metrics forwarder.
+        assert!(r.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn reordered_and_repeated_fragments_between_metrics_still_complete() {
+        // Metrics and logs have a sealer each, as the sender does it.
+        let mut metrics = Sealer::with_prefix(key(), 1);
+        let mut logs = Sealer::with_prefix(key(), 2);
+        let body = lines(900);
+        let mut f = sealed_batch(&mut logs, 77, &body);
+        assert!(f.len() >= 8);
+        f.reverse();
+        f.swap(2, 7);
+        let mut r = Rig::new(true);
+        for (i, d) in f.iter().enumerate() {
+            r.take(
+                &metrics.seal(format!("m value={i}\n").as_bytes()),
+                Duration::ZERO,
+            );
+            r.take(d, Duration::ZERO);
+            if i % 4 == 0 {
+                // A repeated datagram never reaches the reassembler: the replay window stops it.
+                r.take(d, Duration::ZERO);
+            }
+        }
+        assert_eq!(r.batches(), vec![body]);
+        assert_eq!(r.rx.try_iter().count(), f.len());
+        assert_eq!(
+            r.c.get("cmqt_unseal_replays_total"),
+            f.len().div_ceil(4) as u64
+        );
+        assert_eq!(r.c.get("cmqt_unseal_log_duplicate_fragments_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), f.len() as u64);
+        // A fragment sealed twice (new sequence, same index) is the reassembler's duplicate.
+        let frame = zstd::bulk::compress(&lines(400), 3).unwrap();
+        let (count, mut pieces) = wire::fragments(&frame).unwrap();
+        let (i, d) = pieces.next().unwrap();
+        r.take(&logs.seal_fragment(78, i, count, d), Duration::ZERO);
+        r.take(&logs.seal_fragment(78, i, count, d), Duration::ZERO);
+        assert_eq!(r.c.get("cmqt_unseal_log_duplicate_fragments_total"), 1);
+    }
+
+    #[test]
+    fn a_batch_missing_a_fragment_is_dropped_after_the_timeout() {
+        let mut s = Sealer::with_prefix(key(), 4);
+        let f = sealed_batch(&mut s, 1, &lines(300));
+        let complete = sealed_batch(&mut s, 2, &lines(2));
+        let mut r = Rig::new(true);
+        for d in f.iter().skip(1) {
+            r.take(d, Duration::ZERO);
+        }
+        assert_eq!(r.c.get("cmqt_unseal_log_incomplete_dropped_total"), 0);
+        // Any later datagram ages it out; that one's own batch is not affected.
+        r.take(&complete[0], crate::reassemble::TIMEOUT);
+        assert_eq!(r.c.get("cmqt_unseal_log_incomplete_dropped_total"), 1);
+        assert_eq!(r.c.get("cmqt_unseal_log_batches_total"), 1);
+        assert_eq!(r.batches().len(), 1);
+        // The missing fragment was a sequence gap, counted like any lost datagram.
+        assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0); // the first datagram of a prefix makes no gap
+        assert_eq!(r.logs.reassembler.held(), (0, 0));
+    }
+
+    #[test]
+    fn a_bad_frame_and_a_bomb_are_counted_and_not_forwarded() {
+        let mut s = Sealer::with_prefix(key(), 4);
+        let mut r = Rig::new(true);
+        r.take(
+            &s.seal_fragment(1, 0, 1, b"not a zstd frame"),
+            Duration::ZERO,
+        );
+        let bomb = zstd::bulk::compress(&vec![b'a'; wire::MAX_DECOMPRESSED + 1], 3).unwrap();
+        r.take(&s.seal_fragment(2, 0, 1, &bomb), Duration::ZERO);
+        // Authenticated, but no fragment header.
+        let mut plain = Sealer::with_prefix(key(), 5);
+        let mut d = plain.seal(b"short");
+        d[0] = wire::VERSION_LOG_FRAGMENT;
+        r.take(&d, Duration::ZERO);
+        assert_eq!(r.c.get("cmqt_unseal_auth_failures_total"), 1); // the version byte is authenticated
+        r.take(&s.seal_fragment(3, 0, 1, b""), Duration::ZERO);
+        assert_eq!(r.c.get("cmqt_unseal_log_malformed_fragments_total"), 1);
+        assert_eq!(r.c.get("cmqt_unseal_log_decompress_failures_total"), 2);
+        assert_eq!(r.c.get("cmqt_unseal_log_batches_total"), 0);
+        assert!(r.batches().is_empty());
+    }
+
+    #[test]
+    fn without_log_forward_url_version_4_is_counted_and_discarded() {
+        let mut metrics = Sealer::with_prefix(key(), 1);
+        let mut logs = Sealer::with_prefix(key(), 2);
+        let f = sealed_batch(&mut logs, 1, &lines(300));
+        let mut r = Rig::new(false);
+        r.take(&metrics.seal(b"m value=1\n"), Duration::ZERO);
+        for d in &f {
+            r.take(d, Duration::ZERO);
+        }
+        r.take(&metrics.seal(b"m value=2\n"), Duration::ZERO);
+        assert_eq!(r.c.get("cmqt_unseal_log_discarded_total"), f.len() as u64);
+        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_malformed_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), f.len() as u64 + 2);
+        assert_eq!(r.logs.reassembler.held(), (0, 0));
+        // Metrics pass as before.
+        assert_eq!(
+            r.rx.try_iter().collect::<Vec<_>>(),
+            vec![b"m value=1\n".to_vec(), b"m value=2\n".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_config_without_the_log_key_still_loads() {
+        let old: Config = toml::from_str("listen = \"[::]:9514\"\nkey_file = \"/k\"\n").unwrap();
+        assert!(old.log_forward_url.is_none());
+        assert_eq!(old.forward_url, "http://127.0.0.1:8428/influx/write");
+        let new: Config = toml::from_str(
+            "listen = \"[::]:9514\"\nkey_file = \"/k\"\nlog_forward_url = \"http://127.0.0.1:9428/insert/jsonline\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            new.log_forward_url.as_deref(),
+            Some("http://127.0.0.1:9428/insert/jsonline")
+        );
     }
 }

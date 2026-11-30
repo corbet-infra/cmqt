@@ -4,3 +4,5 @@ key_file = "/run/secrets/cmqt-relay.key"   # mode 0600
 rcvbuf = 8388608
 forward_url = "http://127.0.0.1:8428/influx/write"   # VictoriaMetrics, started with -influxSkipSingleField
 metrics_listen = "127.0.0.1:9515"
+# Log batches go to VictoriaLogs; without this key log datagrams are counted and discarded.
+# log_forward_url = "http://127.0.0.1:9428/insert/jsonline?_stream_fields=host_name,unit&_msg_field=_msg&_time_field=_time"

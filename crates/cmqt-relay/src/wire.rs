@@ -1,4 +1,4 @@
-//! Sealed datagram format v1 (see `docs/relay-datagram.md`), key loading,
+//! Sealed datagram format (see `docs/relay-datagram.md`; version 1 below), key loading,
 //! replay window and sequence gap accounting.
 //!
 //! ```text
@@ -27,6 +27,14 @@ use std::os::unix::fs::PermissionsExt;
 pub const VERSION: u8 = 1;
 pub const VERSION_ZSTD: u8 = 2;
 pub const VERSION_DICT: u8 = 3;
+/// Version 4: one fragment of a log batch. The plaintext is `batch_id` (u32), `index` (u16),
+/// `count` (u16), all big endian, then the fragment's bytes of the batch's zstd frame (level 3, no
+/// dictionary). `open` does not accept it; `open_fragment` does.
+pub const VERSION_LOG_FRAGMENT: u8 = 4;
+/// Bytes of `batch_id`, `index` and `count` before the fragment's data.
+pub const FRAGMENT_HEADER: usize = 8;
+/// Most fragments one batch may have: a 64 KiB batch needs at most 61, the rest is margin.
+pub const MAX_FRAGMENTS: usize = 256;
 static DICT: &[u8] = include_bytes!("../dict/relay-v3.zdict");
 const LEVEL: i32 = 3;
 
@@ -86,6 +94,8 @@ pub const HEADER: usize = 13;
 pub const TAG: usize = 16;
 /// Largest plaintext the flusher packs (well below the IPv6 minimum MTU of 1280).
 pub const MAX_PAYLOAD: usize = 1100;
+/// Largest piece of a batch's frame one fragment carries.
+pub const FRAGMENT_DATA_MAX: usize = MAX_PAYLOAD - FRAGMENT_HEADER;
 
 /// Key file: 32 raw bytes, or 64 hex characters (trailing newline allowed).
 /// Group and other permission bits make the file unusable (except a systemd credential, 0440 under /run/credentials/).
@@ -137,6 +147,15 @@ impl Sealer {
             seq: 0,
         }
     }
+    /// A second sealer with the same key and ANOTHER prefix, counting from 0: a stream of its own
+    /// for the receiver's replay window, and no nonce in common with this one.
+    pub fn sibling(&self) -> Sealer {
+        let mut prefix = rand::random::<u32>();
+        while prefix == self.prefix {
+            prefix = rand::random::<u32>();
+        }
+        Self::with_prefix(self.aead.clone(), prefix)
+    }
     pub fn seal(&mut self, payload: &[u8]) -> Vec<u8> {
         self.seal_version(VERSION, payload)
     }
@@ -148,6 +167,17 @@ impl Sealer {
             VERSION_ZSTD
         };
         self.seal_version(v, compressed)
+    }
+    /// Seal fragment `index` of the `count` fragments of batch `batch_id` as version 4; `data` is
+    /// at most `FRAGMENT_DATA_MAX` bytes of the batch's frame.
+    pub fn seal_fragment(&mut self, batch_id: u32, index: u16, count: u16, data: &[u8]) -> Vec<u8> {
+        debug_assert!(data.len() <= FRAGMENT_DATA_MAX && index < count);
+        let mut p = Vec::with_capacity(FRAGMENT_HEADER + data.len());
+        p.extend_from_slice(&batch_id.to_be_bytes());
+        p.extend_from_slice(&index.to_be_bytes());
+        p.extend_from_slice(&count.to_be_bytes());
+        p.extend_from_slice(data);
+        self.seal_version(VERSION_LOG_FRAGMENT, &p)
     }
     fn seal_version(&mut self, version: u8, payload: &[u8]) -> Vec<u8> {
         let mut hdr = [0u8; HEADER];
@@ -200,15 +230,7 @@ pub fn open(aead: &ChaCha20Poly1305, d: &[u8]) -> Result<Opened, OpenError> {
     if d[0] != VERSION && d[0] != VERSION_ZSTD && d[0] != VERSION_DICT {
         return Err(OpenError::Version(d[0]));
     }
-    let mut payload = aead
-        .decrypt(
-            &nonce(&d[..HEADER]),
-            Payload {
-                msg: &d[HEADER..],
-                aad: &d[..HEADER],
-            },
-        )
-        .map_err(|_| OpenError::Auth)?;
+    let mut payload = decrypt(aead, d)?;
     if d[0] == VERSION_DICT {
         payload = decompress(&payload, MAX_DECOMPRESSED).map_err(|_| OpenError::Decompress)?;
     } else if d[0] == VERSION_ZSTD {
@@ -220,6 +242,68 @@ pub fn open(aead: &ChaCha20Poly1305, d: &[u8]) -> Result<Opened, OpenError> {
         seq: u64::from_be_bytes(d[5..13].try_into().unwrap()),
         payload,
     })
+}
+
+fn decrypt(aead: &ChaCha20Poly1305, d: &[u8]) -> Result<Vec<u8>, OpenError> {
+    aead.decrypt(
+        &nonce(&d[..HEADER]),
+        Payload {
+            msg: &d[HEADER..],
+            aad: &d[..HEADER],
+        },
+    )
+    .map_err(|_| OpenError::Auth)
+}
+
+/// Open a version 4 datagram; the payload is the fragment plaintext (see `parse_fragment`).
+pub fn open_fragment(aead: &ChaCha20Poly1305, d: &[u8]) -> Result<Opened, OpenError> {
+    if d.len() < HEADER + TAG {
+        return Err(OpenError::Short);
+    }
+    if d[0] != VERSION_LOG_FRAGMENT {
+        return Err(OpenError::Version(d[0]));
+    }
+    Ok(Opened {
+        prefix: u32::from_be_bytes(d[1..5].try_into().unwrap()),
+        seq: u64::from_be_bytes(d[5..13].try_into().unwrap()),
+        payload: decrypt(aead, d)?,
+    })
+}
+
+/// The number of fragments of a batch frame and its pieces with their index. `None`: the frame is
+/// empty or needs more than `MAX_FRAGMENTS`.
+pub fn fragments(frame: &[u8]) -> Option<(u16, impl Iterator<Item = (u16, &[u8])>)> {
+    let count = frame.len().div_ceil(FRAGMENT_DATA_MAX);
+    if count == 0 || count > MAX_FRAGMENTS {
+        return None;
+    }
+    let pieces = frame
+        .chunks(FRAGMENT_DATA_MAX)
+        .zip(0u16..)
+        .map(|(d, i)| (i, d));
+    Some((count as u16, pieces))
+}
+
+pub struct Fragment<'a> {
+    pub batch_id: u32,
+    pub index: u16,
+    pub count: u16,
+    pub data: &'a [u8],
+}
+
+/// The fields of a fragment plaintext. `None`: no data, `count` of 0 or above `MAX_FRAGMENTS`, or
+/// `index` not below `count`.
+pub fn parse_fragment(p: &[u8]) -> Option<Fragment<'_>> {
+    if p.len() <= FRAGMENT_HEADER {
+        return None;
+    }
+    let f = Fragment {
+        batch_id: u32::from_be_bytes(p[0..4].try_into().ok()?),
+        index: u16::from_be_bytes(p[4..6].try_into().ok()?),
+        count: u16::from_be_bytes(p[6..8].try_into().ok()?),
+        data: &p[FRAGMENT_HEADER..],
+    };
+    (f.count != 0 && usize::from(f.count) <= MAX_FRAGMENTS && f.index < f.count).then_some(f)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -302,9 +386,25 @@ impl Bucket {
     }
     /// Take one token; returns how long to wait before sending.
     pub fn take(&mut self) -> std::time::Duration {
-        let now = std::time::Instant::now();
-        self.tokens = (self.tokens + (now - self.last).as_secs_f64() * self.rate).min(self.burst);
-        self.last = now;
+        self.take_at(std::time::Instant::now())
+    }
+    pub fn rate(&self) -> f64 {
+        self.rate
+    }
+    /// Tokens missing to a full bucket, as of the last refill.
+    pub fn missing(&self) -> f64 {
+        self.burst - self.tokens
+    }
+    /// Refill up to `now`; returns the tokens that did not fit (the bucket was full: nobody needed them).
+    pub fn refill(&mut self, now: std::time::Instant) -> f64 {
+        let raw = self.tokens + now.saturating_duration_since(self.last).as_secs_f64() * self.rate;
+        self.tokens = raw.min(self.burst);
+        self.last = self.last.max(now);
+        (raw - self.burst).max(0.0)
+    }
+    /// `take` with the clock given.
+    pub fn take_at(&mut self, now: std::time::Instant) -> std::time::Duration {
+        self.refill(now);
         self.tokens -= 1.0;
         if self.tokens >= 0.0 {
             std::time::Duration::ZERO
@@ -423,6 +523,54 @@ mod tests {
         assert!(load_key(p.to_str().unwrap()).is_err());
         std::fs::remove_file(&p).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn fragment_datagram_layout_and_limits() {
+        let mut s = Sealer::with_prefix(aead(), 5);
+        let frame: Vec<u8> = (0..2 * FRAGMENT_DATA_MAX + 1).map(|i| i as u8).collect();
+        let (count, pieces) = fragments(&frame).unwrap();
+        assert_eq!(count, 3);
+        let sealed: Vec<_> = pieces
+            .map(|(i, d)| s.seal_fragment(0x0102_0304, i, count, d))
+            .collect();
+        // The largest fragment fills a datagram exactly as the largest metrics payload does.
+        assert_eq!(sealed[0].len(), HEADER + MAX_PAYLOAD + TAG);
+        assert_eq!(sealed[2].len(), HEADER + FRAGMENT_HEADER + 1 + TAG);
+        assert_eq!(sealed[1][0], VERSION_LOG_FRAGMENT);
+        // `open` keeps refusing the version; `open_fragment` takes only this one.
+        assert_eq!(
+            open(&aead(), &sealed[1]).err(),
+            Some(OpenError::Version(VERSION_LOG_FRAGMENT))
+        );
+        let metrics = s.seal(b"m value=1\n");
+        assert_eq!(
+            open_fragment(&aead(), &metrics).err(),
+            Some(OpenError::Version(VERSION))
+        );
+        let o = open_fragment(&aead(), &sealed[1]).unwrap();
+        assert_eq!((o.prefix, o.seq), (5, 1));
+        assert_eq!(&o.payload[..8], &[1, 2, 3, 4, 0, 1, 0, 3]);
+        let f = parse_fragment(&o.payload).unwrap();
+        assert_eq!((f.batch_id, f.index, f.count), (0x0102_0304, 1, 3));
+        assert_eq!(f.data, &frame[FRAGMENT_DATA_MAX..2 * FRAGMENT_DATA_MAX]);
+        let mut t = sealed[1].clone();
+        t[30] ^= 1;
+        assert_eq!(open_fragment(&aead(), &t).err(), Some(OpenError::Auth));
+        assert!(fragments(&[]).is_none());
+        assert!(fragments(&vec![0; MAX_FRAGMENTS * FRAGMENT_DATA_MAX]).is_some());
+        assert!(fragments(&vec![0; MAX_FRAGMENTS * FRAGMENT_DATA_MAX + 1]).is_none());
+    }
+
+    #[test]
+    fn a_sibling_sealer_has_another_prefix_and_its_own_sequence() {
+        let mut a = Sealer::with_prefix(aead(), 1);
+        a.seal(b"x");
+        let mut b = a.sibling();
+        let (da, db) = (a.seal(b"x"), b.seal(b"x"));
+        assert_ne!(da[1..5], db[1..5]);
+        assert_eq!(open(&aead(), &da).unwrap().seq, 1);
+        assert_eq!(open(&aead(), &db).unwrap().seq, 0);
     }
 
     #[test]
