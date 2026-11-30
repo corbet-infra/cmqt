@@ -84,8 +84,24 @@ pub const COUNTERS: &[(&str, &str)] = &[
         "Datagrams dropped because the forward queue was full.",
     ),
     (
-        "cmqt_unseal_log_fragments_total",
-        "Log fragments accepted (they are also counted in received).",
+        "cmqt_unseal_log_received_total",
+        "Log datagrams (version 4) that authenticated and were accepted; not in received.",
+    ),
+    (
+        "cmqt_unseal_log_gap_total",
+        "Log datagrams skipped by sequence jumps of the log sender prefix; not in gap.",
+    ),
+    (
+        "cmqt_unseal_log_late_total",
+        "Log datagrams that arrived after a gap was counted; not in late.",
+    ),
+    (
+        "cmqt_unseal_log_replays_total",
+        "Authenticated log datagrams rejected as duplicates or too old; not in replays.",
+    ),
+    (
+        "cmqt_unseal_log_auth_failures_total",
+        "Datagrams with the log version byte that failed authentication.",
     ),
     (
         "cmqt_unseal_log_discarded_total",
@@ -105,7 +121,7 @@ pub const COUNTERS: &[(&str, &str)] = &[
     ),
     (
         "cmqt_unseal_log_incomplete_dropped_total",
-        "Log batches dropped because a fragment was still missing after 10 s.",
+        "Log batches dropped because a fragment was still missing after 120 s.",
     ),
     (
         "cmqt_unseal_log_bound_dropped_total",
@@ -255,24 +271,26 @@ pub fn accept_any(
         return accept(aead, replay, c, d, tx);
     }
     let o = match wire::open_fragment(aead, d) {
-        Err(OpenError::Auth) => return c.add("cmqt_unseal_auth_failures_total", 1),
+        Err(OpenError::Auth) => return c.add("cmqt_unseal_log_auth_failures_total", 1),
+        // Too short to be anything: malformed, as before.
         Err(_) => return c.add("cmqt_unseal_malformed_total", 1),
         Ok(o) => o,
     };
-    if !account(replay, c, o.prefix, o.seq) {
+    // Its own counters: the loss alert on the metrics ones must not see the log lane.
+    if !account(replay, c, o.prefix, o.seq, &LOG_ACCOUNT) {
         return;
     }
     let Some(ltx) = &logs.tx else {
         return c.add("cmqt_unseal_log_discarded_total", 1);
     };
-    c.add("cmqt_unseal_log_fragments_total", 1);
     let (pushed, bound) = logs.reassembler.push(o.prefix, &o.payload, now);
     c.add("cmqt_unseal_log_bound_dropped_total", bound);
     match pushed {
         Pushed::Pending => {}
         Pushed::Duplicate => c.add("cmqt_unseal_log_duplicate_fragments_total", 1),
         Pushed::Malformed => c.add("cmqt_unseal_log_malformed_fragments_total", 1),
-        Pushed::Refused => c.add("cmqt_unseal_log_bound_dropped_total", 1),
+        // Its batch is in `bound` already.
+        Pushed::Refused => {}
         Pushed::Complete(frame) => match zstd::bulk::decompress(&frame, wire::MAX_DECOMPRESSED) {
             Err(_) => c.add("cmqt_unseal_log_decompress_failures_total", 1),
             Ok(lines) => {
@@ -285,19 +303,39 @@ pub fn accept_any(
     }
 }
 
+/// The counters of one lane's datagram accounting.
+struct Account {
+    received: &'static str,
+    gap: &'static str,
+    late: &'static str,
+    replays: &'static str,
+}
+const METRICS_ACCOUNT: Account = Account {
+    received: "cmqt_unseal_received_total",
+    gap: "cmqt_unseal_gap_total",
+    late: "cmqt_unseal_late_total",
+    replays: "cmqt_unseal_replays_total",
+};
+const LOG_ACCOUNT: Account = Account {
+    received: "cmqt_unseal_log_received_total",
+    gap: "cmqt_unseal_log_gap_total",
+    late: "cmqt_unseal_log_late_total",
+    replays: "cmqt_unseal_log_replays_total",
+};
+
 /// Replay check and the received/gap/late accounting of one authenticated datagram; `false`: a
 /// replay, drop it.
-fn account(replay: &mut Replay, c: &Counters, prefix: u32, seq: u64) -> bool {
+fn account(replay: &mut Replay, c: &Counters, prefix: u32, seq: u64, a: &Account) -> bool {
     match replay.check(prefix, seq) {
         Verdict::Replay => {
-            c.add("cmqt_unseal_replays_total", 1);
+            c.add(a.replays, 1);
             false
         }
         v => {
-            c.add("cmqt_unseal_received_total", 1);
+            c.add(a.received, 1);
             match v {
-                Verdict::New { lost } => c.add("cmqt_unseal_gap_total", lost),
-                _ => c.add("cmqt_unseal_late_total", 1),
+                Verdict::New { lost } => c.add(a.gap, lost),
+                _ => c.add(a.late, 1),
             }
             true
         }
@@ -316,7 +354,9 @@ pub fn accept(
         Err(OpenError::Auth) => c.add("cmqt_unseal_auth_failures_total", 1),
         Err(_) => c.add("cmqt_unseal_malformed_total", 1), // short, unknown version, or a bad zstd frame
         Ok(o) => {
-            if account(replay, c, o.prefix, o.seq) && tx.try_send(o.payload).is_err() {
+            if account(replay, c, o.prefix, o.seq, &METRICS_ACCOUNT)
+                && tx.try_send(o.payload).is_err()
+            {
                 c.add("cmqt_unseal_queue_dropped_total", 1);
             }
         }
@@ -525,8 +565,9 @@ mod tests {
         }
         assert_eq!(r.batches(), vec![small, large]);
         let n = (a.len() + b.len()) as u64;
-        assert_eq!(r.c.get("cmqt_unseal_received_total"), n);
-        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), n);
+        assert_eq!(r.c.get("cmqt_unseal_log_received_total"), n);
+        // The metrics counters do not see the log lane.
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), 0);
         assert_eq!(r.c.get("cmqt_unseal_log_batches_total"), 2);
         assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0);
         // Nothing of it reached the metrics forwarder.
@@ -558,11 +599,13 @@ mod tests {
         assert_eq!(r.batches(), vec![body]);
         assert_eq!(r.rx.try_iter().count(), f.len());
         assert_eq!(
-            r.c.get("cmqt_unseal_replays_total"),
+            r.c.get("cmqt_unseal_log_replays_total"),
             f.len().div_ceil(4) as u64
         );
+        assert_eq!(r.c.get("cmqt_unseal_replays_total"), 0);
         assert_eq!(r.c.get("cmqt_unseal_log_duplicate_fragments_total"), 0);
-        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), f.len() as u64);
+        assert_eq!(r.c.get("cmqt_unseal_log_received_total"), f.len() as u64);
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), f.len() as u64);
         // A fragment sealed twice (new sequence, same index) is the reassembler's duplicate.
         let frame = zstd::bulk::compress(&lines(400), 3).unwrap();
         let (count, mut pieces) = wire::fragments(&frame).unwrap();
@@ -595,10 +638,18 @@ mod tests {
         assert_eq!(r.c.get("cmqt_unseal_replays_total"), 0);
         assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0);
         assert_eq!(r.c.get("cmqt_unseal_late_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), 200);
         assert_eq!(
-            r.c.get("cmqt_unseal_received_total"),
-            200 + early.len() as u64
+            r.c.get("cmqt_unseal_log_received_total"),
+            early.len() as u64
         );
+        for name in ["replays", "gap", "late"] {
+            assert_eq!(
+                r.c.get(&format!("cmqt_unseal_log_{name}_total")),
+                0,
+                "{name}"
+            );
+        }
         assert_eq!(r.c.get("cmqt_unseal_queue_dropped_total"), 0);
         // In ONE sequence space the same fragments are too old and refused: why the lanes differ.
         let mut one = Sealer::with_prefix(key(), 9);
@@ -612,7 +663,7 @@ mod tests {
             let _ = r.rx.try_recv();
         }
         r.take(&early[0], Duration::ZERO);
-        assert_eq!(r.c.get("cmqt_unseal_replays_total"), 1);
+        assert_eq!(r.c.get("cmqt_unseal_log_replays_total"), 1);
         assert!(r.batches().is_empty());
     }
 
@@ -632,7 +683,14 @@ mod tests {
         assert_eq!(r.c.get("cmqt_unseal_log_batches_total"), 1);
         assert_eq!(r.batches().len(), 1);
         // The missing fragment was a sequence gap, counted like any lost datagram.
-        assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0); // the first datagram of a prefix makes no gap
+        // A lost log datagram is a gap of the log lane only: the loss alert reads the metrics one.
+        let later = sealed_batch(&mut s, 3, &lines(2));
+        s.seal(b"lost");
+        let after = sealed_batch(&mut s, 4, &lines(2));
+        r.take(&later[0], crate::reassemble::TIMEOUT);
+        r.take(&after[0], crate::reassemble::TIMEOUT);
+        assert_eq!(r.c.get("cmqt_unseal_log_gap_total"), 1);
+        assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0);
         assert_eq!(r.logs.reassembler.held(), (0, 0));
     }
 
@@ -651,7 +709,9 @@ mod tests {
         let mut d = plain.seal(b"short");
         d[0] = wire::VERSION_LOG_FRAGMENT;
         r.take(&d, Duration::ZERO);
-        assert_eq!(r.c.get("cmqt_unseal_auth_failures_total"), 1); // the version byte is authenticated
+        // The version byte is authenticated.
+        assert_eq!(r.c.get("cmqt_unseal_log_auth_failures_total"), 1);
+        assert_eq!(r.c.get("cmqt_unseal_auth_failures_total"), 0);
         r.take(&s.seal_fragment(3, 0, 1, b""), Duration::ZERO);
         assert_eq!(r.c.get("cmqt_unseal_log_malformed_fragments_total"), 1);
         assert_eq!(r.c.get("cmqt_unseal_log_decompress_failures_total"), 2);
@@ -671,9 +731,9 @@ mod tests {
         }
         r.take(&metrics.seal(b"m value=2\n"), Duration::ZERO);
         assert_eq!(r.c.get("cmqt_unseal_log_discarded_total"), f.len() as u64);
-        assert_eq!(r.c.get("cmqt_unseal_log_fragments_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_received_total"), 2);
         assert_eq!(r.c.get("cmqt_unseal_malformed_total"), 0);
-        assert_eq!(r.c.get("cmqt_unseal_received_total"), f.len() as u64 + 2);
+        assert_eq!(r.c.get("cmqt_unseal_log_received_total"), f.len() as u64);
         assert_eq!(r.logs.reassembler.held(), (0, 0));
         // Metrics pass as before.
         assert_eq!(

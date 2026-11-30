@@ -2,8 +2,8 @@
 //! per (sender prefix, batch id) and hand out the batch's zstd frame once all are there.
 //!
 //! Bounded: at most `MAX_BATCHES` incomplete batches and `MAX_HELD` bytes of held fragments; the
-//! oldest incomplete batch gives way. A batch incomplete for `TIMEOUT` is dropped. The clock is a
-//! parameter, so nothing here sleeps or reads the time.
+//! oldest incomplete batch gives way; these bounds are the protection. A batch incomplete for
+//! `TIMEOUT` is dropped as well. The clock is a parameter, so nothing here sleeps or reads the time.
 
 use crate::wire::{self, Fragment};
 use std::collections::VecDeque;
@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 
 pub const MAX_BATCHES: usize = 256;
 pub const MAX_HELD: usize = 2 << 20;
-pub const TIMEOUT: Duration = Duration::from_secs(10);
+/// Long, because the sender paces log fragments behind metrics: during a metrics backlog, or with
+/// a low `log_rate_pps`, the fragments of one batch legitimately arrive far apart.
+pub const TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Pushed {
@@ -66,8 +68,8 @@ impl Reassembler {
         }
     }
 
-    /// Take one fragment plaintext of sender `prefix`. The second value is the number of older
-    /// incomplete batches dropped to stay within the bounds.
+    /// Take one fragment plaintext of sender `prefix`. The second value is the number of
+    /// incomplete batches dropped to stay within the bounds, a `Refused` fragment's own included.
     pub fn push(&mut self, prefix: u32, payload: &[u8], now: Instant) -> (Pushed, u64) {
         let Some(Fragment {
             batch_id,
@@ -99,7 +101,7 @@ impl Reassembler {
         let slots = count * std::mem::size_of::<Vec<u8>>();
         let need = data.len() + if at.is_none() { slots } else { 0 };
         if need > MAX_HELD {
-            return (Pushed::Refused, 0);
+            return (Pushed::Refused, 1);
         }
         // Make room: the oldest incomplete batches go first, this fragment's own batch included.
         while self.held + need > MAX_HELD || (at.is_none() && self.batches.len() >= MAX_BATCHES) {
@@ -308,5 +310,38 @@ mod tests {
         // The newest batch survived and completes.
         let (p, _) = r.push(1, &plain(39, 60, 61, &data), now);
         assert!(matches!(p, Pushed::Complete(f) if f.len() == 61 * FRAGMENT_DATA_MAX));
+    }
+
+    #[test]
+    fn a_refused_fragment_counts_its_batch_once() {
+        let now = Instant::now();
+        let mut r = Reassembler::default();
+        let data = vec![7u8; FRAGMENT_DATA_MAX];
+        // Batch 0 is the oldest; 31 younger ones nearly fill the 2 MiB.
+        assert_eq!(
+            r.push(1, &plain(0, 0, 61, &data), now),
+            (Pushed::Pending, 0)
+        );
+        for id in 1..=31u32 {
+            for i in 0..60u16 {
+                assert_eq!(
+                    r.push(1, &plain(id, i, 61, &data), now),
+                    (Pushed::Pending, 0)
+                );
+            }
+        }
+        // Batch 0 grows until it does not fit: the oldest batch gives way, and that is itself.
+        let mut i = 1;
+        let last = loop {
+            let p = r.push(1, &plain(0, i, 61, &data), now);
+            if p != (Pushed::Pending, 0) {
+                break p;
+            }
+            i += 1;
+        };
+        assert_eq!(last, (Pushed::Refused, 1));
+        assert!(i > 1 && i < 60, "{i}");
+        assert_eq!(r.held().0, 31);
+        assert!(r.held().1 <= MAX_HELD);
     }
 }
