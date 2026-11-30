@@ -271,20 +271,46 @@ fn timed_out(e: &std::io::Error) -> bool {
     )
 }
 
-/// Give the socket what is left until `deadline` for its next read or write.
-fn arm(sock: &TcpStream, deadline: Instant) -> Result<(), Reason> {
-    let left = deadline.saturating_duration_since(Instant::now());
-    if left.is_zero() {
-        return Err(Reason::Timeout);
+/// The socket under a hard deadline: every single read and write gets only the time that is left
+/// until it, and none once it has passed. So no run of small reads (a server that trickles bytes,
+/// inside the TLS handshake as well) can outlive the probe's timeout.
+struct Bounded<'a> {
+    sock: &'a TcpStream,
+    deadline: Instant,
+}
+
+impl Bounded<'_> {
+    fn arm(&self) -> std::io::Result<()> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.sock.set_read_timeout(Some(left))?;
+        self.sock.set_write_timeout(Some(left))
     }
-    let _ = sock.set_read_timeout(Some(left));
-    let _ = sock.set_write_timeout(Some(left));
-    Ok(())
+}
+
+impl Read for Bounded<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for Bounded<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.arm()?;
+        self.sock.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
 }
 
 /// The status of `HTTP/1.x NNN ...`.
 fn status_of(line: &[u8]) -> Option<u16> {
-    let l = std::str::from_utf8(line).ok()?;
+    // The reason phrase is optional, so the code may be the last thing before the line end.
+    let l = std::str::from_utf8(line).ok()?.trim_end();
     let mut it = l.split(' ');
     if !it.next()?.starts_with("HTTP/") {
         return None;
@@ -323,15 +349,18 @@ fn attempt(
             Err(e) => slow |= timed_out(&e),
         }
     }
-    let mut sock = sock.ok_or(if slow {
+    let sock = sock.ok_or(if slow {
         Reason::Timeout
     } else {
         Reason::Connect
     })?;
+    let mut sock = Bounded {
+        sock: &sock,
+        deadline,
+    };
     let name = ServerName::try_from(p.host.clone()).map_err(|_| Reason::Tls)?;
     let mut conn = rustls::ClientConnection::new(tls.clone(), name).map_err(|_| Reason::Tls)?;
     while conn.is_handshaking() {
-        arm(&sock, deadline)?;
         conn.complete_io(&mut sock).map_err(|e| {
             if timed_out(&e) {
                 Reason::Timeout
@@ -357,7 +386,6 @@ fn attempt(
         p.path, p.host, user_agent
     );
     let mut stream = rustls::Stream::new(&mut conn, &mut sock);
-    arm(stream.sock, deadline)?;
     stream.write_all(request.as_bytes()).map_err(io)?;
     let mut head = Vec::with_capacity(256);
     let mut buf = [0u8; 1024];
@@ -368,7 +396,6 @@ fn attempt(
         if head.len() >= HEAD_MAX {
             return Err(Reason::Status);
         }
-        arm(stream.sock, deadline)?;
         match stream.read(&mut buf).map_err(io)? {
             0 => return Err(Reason::Status),
             n => head.extend_from_slice(&buf[..n]),
@@ -545,6 +572,15 @@ pub fn spawn(path: String, emit: Emit, c: Arc<Counters>) -> Result<(), String> {
     Ok(())
 }
 
+/// One of the `MAX_IN_FLIGHT` places; dropping it frees the place, on a panic's unwind too.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn schedule(path: &str, tls: &Arc<rustls::ClientConfig>, emit: &Emit, c: &Arc<Counters>) {
     let mut loader = Loader::new(path);
     let mut due: Vec<Instant> = Vec::new();
@@ -587,8 +623,14 @@ fn schedule(path: &str, tls: &Arc<rustls::ClientConfig>, emit: &Emit, c: &Arc<Co
             let started = std::thread::Builder::new()
                 .name("probe".into())
                 .spawn(move || {
-                    let o = probe(&p, &ua, timeout, &tls);
-                    slot.fetch_sub(1, Ordering::Relaxed);
+                    // The place is given back when this thread ends, however it ends.
+                    let slot = Slot(slot);
+                    let run = std::panic::AssertUnwindSafe(|| probe(&p, &ua, timeout, &tls));
+                    let Ok(o) = std::panic::catch_unwind(run) else {
+                        c.add("cmqt_flush_probe_panics_total", 1);
+                        return;
+                    };
+                    drop(slot);
                     c.add("cmqt_flush_probes_total", 1);
                     let ts = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
@@ -646,6 +688,14 @@ mod tests {
     /// A TLS server on localhost (certificate for `localhost`) answering every connection with
     /// `answer`; the requests it read come back through the channel.
     fn server(answer: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
+        server_with(answer, Duration::ZERO)
+    }
+
+    /// `server` with a pause before every byte of the answer.
+    fn server_with(
+        answer: &'static str,
+        pause: Duration,
+    ) -> (u16, std::sync::mpsc::Receiver<String>) {
         let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
         ))
@@ -679,7 +729,16 @@ mod tests {
                 if got.is_empty() {
                     continue; // the client refused the handshake
                 }
-                let _ = s.write_all(answer.as_bytes());
+                if pause.is_zero() {
+                    let _ = s.write_all(answer.as_bytes());
+                } else {
+                    for b in answer.as_bytes() {
+                        std::thread::sleep(pause);
+                        if s.write_all(&[*b]).and_then(|()| s.flush()).is_err() {
+                            break;
+                        }
+                    }
+                }
                 s.conn.send_close_notify();
                 let _ = s.flush();
                 if tx.send(String::from_utf8_lossy(&got).into_owned()).is_err() {
@@ -688,6 +747,40 @@ mod tests {
             }
         });
         (port, rx)
+    }
+
+    /// As `server`, but the answer goes out one byte per 200 ms.
+    fn slow_server() -> (u16, std::sync::mpsc::Receiver<String>) {
+        server_with(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            Duration::from_millis(200),
+        )
+    }
+
+    /// A TCP relay in front of `port` that hands the server's bytes to the client one per 200 ms
+    /// (the client's bytes at once); returns its port.
+    fn trickle(port: u16) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let front = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let Ok((client, _)) = l.accept() else { return };
+            let Ok(upstream) = TcpStream::connect(("127.0.0.1", port)) else {
+                return;
+            };
+            let (mut c2, mut u2) = (client.try_clone().unwrap(), upstream.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut c2, &mut u2);
+            });
+            let (mut upstream, mut client) = (upstream, client);
+            let mut b = [0u8; 1];
+            while matches!(upstream.read(&mut b), Ok(1)) {
+                std::thread::sleep(Duration::from_millis(200));
+                if client.write_all(&b).is_err() {
+                    break;
+                }
+            }
+        });
+        front
     }
 
     fn target(host: &str, port: u16, path: &str, expect: Expect) -> Probe {
@@ -805,6 +898,81 @@ mod tests {
             (0, None, Some(Reason::Timeout))
         );
         assert!(o.duration >= 0.3 && o.duration < 3.0, "{}", o.duration);
+    }
+
+    #[test]
+    fn a_trickling_server_cannot_outlive_the_timeout() {
+        // In the answer: a valid handshake, then the status line one byte per 200 ms.
+        let (port, _r) = slow_server();
+        let p = target("localhost", port, "/", Expect::Below500);
+        let o = probe(&p, "ua", Duration::from_secs(1), &trusting());
+        assert_eq!((o.status, o.failure), (0, Some(Reason::Timeout)));
+        assert!(o.duration >= 1.0 && o.duration < 1.6, "{}", o.duration);
+        // In the handshake: a relay hands the server's bytes on one per 200 ms, each of them a
+        // successful read for the TLS layer.
+        let (port, _r) = server("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        let p = target("localhost", trickle(port), "/", Expect::Below500);
+        let o = probe(&p, "ua", Duration::from_secs(1), &trusting());
+        assert_eq!(
+            (o.status, o.not_after, o.failure),
+            (0, None, Some(Reason::Timeout))
+        );
+        assert!(o.duration >= 1.0 && o.duration < 1.6, "{}", o.duration);
+    }
+
+    #[test]
+    fn a_freed_place_survives_a_panic() {
+        let places = Arc::new(AtomicUsize::new(1));
+        let slot = Slot(places.clone());
+        let r = std::thread::spawn(move || {
+            let _slot = slot;
+            panic!("inside a probe");
+        })
+        .join();
+        assert!(r.is_err());
+        assert_eq!(places.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn status_lines() {
+        for (line, status) in [
+            (&b"HTTP/1.1 200 OK\r"[..], Some(200)),
+            (b"HTTP/1.1 200\r", Some(200)),
+            (b"HTTP/1.1 200 \r", Some(200)),
+            (b"HTTP/1.1 200", Some(200)),
+            (b"HTTP/1.0 404 Not Found\r", Some(404)),
+            (b"HTTP/1.0 301\r", Some(301)),
+            (b"HTTP/2 204\r", Some(204)),
+            (b"HTTP/1.1 20\r", None),
+            (b"HTTP/1.1 2000 OK\r", None),
+            (b"HTTP/1.1 abc OK\r", None),
+            (b"HTTP/1.1\r", None),
+            (b"SSH-2.0-x\r", None),
+            (b"", None),
+        ] {
+            assert_eq!(
+                status_of(line),
+                status,
+                "{:?}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    #[test]
+    fn a_status_line_without_a_reason_phrase_is_up() {
+        let (port, _r) = server("HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n");
+        let o = run(
+            &target("localhost", port, "/", Expect::Exactly200),
+            &trusting(),
+        );
+        assert_eq!((o.status, o.failure), (200, None));
+        let (port, _r) = server("HTTP/1.0 204 No Content\r\n\r\n");
+        let o = run(
+            &target("localhost", port, "/", Expect::Below400),
+            &trusting(),
+        );
+        assert_eq!((o.status, o.failure), (204, None));
     }
 
     #[test]
