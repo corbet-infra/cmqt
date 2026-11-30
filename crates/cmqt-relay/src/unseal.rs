@@ -562,6 +562,50 @@ mod tests {
     }
 
     #[test]
+    fn a_log_batch_overtaken_by_200_metrics_datagrams_is_still_accepted() {
+        // The log lane's own prefix: what waits in the log queue is not old in the metrics window.
+        let mut metrics = Sealer::with_prefix(key(), 1);
+        let mut logs = metrics.sibling();
+        metrics.seal(b"m value=0\n"); // both lanes have sent before
+        let body = lines(900);
+        let early = sealed_batch(&mut logs, 5, &body);
+        assert!(early.len() >= 8);
+        let mut r = Rig::new(true);
+        for i in 0..200 {
+            let d = metrics.seal(format!("m value={i}\n").as_bytes());
+            r.take(&d, Duration::ZERO);
+            // The metrics forwarder's channel in this rig holds 64.
+            assert!(r.rx.try_recv().is_ok());
+        }
+        for d in &early {
+            r.take(d, Duration::from_secs(5));
+        }
+        assert_eq!(r.batches(), vec![body]);
+        assert_eq!(r.c.get("cmqt_unseal_replays_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_gap_total"), 0);
+        assert_eq!(r.c.get("cmqt_unseal_late_total"), 0);
+        assert_eq!(
+            r.c.get("cmqt_unseal_received_total"),
+            200 + early.len() as u64
+        );
+        assert_eq!(r.c.get("cmqt_unseal_queue_dropped_total"), 0);
+        // In ONE sequence space the same fragments are too old and refused: why the lanes differ.
+        let mut one = Sealer::with_prefix(key(), 9);
+        let early = sealed_batch(&mut one, 6, &lines(3));
+        let mut r = Rig::new(true);
+        for i in 0..200 {
+            r.take(
+                &one.seal(format!("m value={i}\n").as_bytes()),
+                Duration::ZERO,
+            );
+            let _ = r.rx.try_recv();
+        }
+        r.take(&early[0], Duration::ZERO);
+        assert_eq!(r.c.get("cmqt_unseal_replays_total"), 1);
+        assert!(r.batches().is_empty());
+    }
+
+    #[test]
     fn a_batch_missing_a_fragment_is_dropped_after_the_timeout() {
         let mut s = Sealer::with_prefix(key(), 4);
         let f = sealed_batch(&mut s, 1, &lines(300));

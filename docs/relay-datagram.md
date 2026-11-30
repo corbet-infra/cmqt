@@ -40,7 +40,7 @@ offset  size  field
 
 | Item | Rule |
 |---|---|
-| Sequence space | Log datagrams are sealed by a sealer of their own: the same key, ANOTHER random prefix, its own sequence from 0. They wait in their own queue while metrics overtake them; in the metrics sequence space every waiting fragment would be a gap first and fall out of the 128-wide replay window soon after. The receiver needs nothing for this: it tracks windows per prefix, and `received`, `gap`, `late` and `replays` sum over both streams. A running sender uses two of the 8 tracked prefixes. |
+| Sequence space | Log datagrams are sealed by a sealer of their own: the same key, ANOTHER random prefix, its own sequence from 0. They wait in their own queue while metrics overtake them; in the metrics sequence space every waiting fragment would be a gap first and fall out of the 128-wide replay window soon after. The receiver needs nothing for this: it tracks windows per prefix, and `received`, `gap`, `late` and `replays` sum over both streams. A running sender therefore uses TWO prefixes (metrics, logs; the log one appears with its first log datagram), so the receiver's 8 tracked prefixes cover four sender restarts, not eight. |
 | Reassembly | Keyed by (prefix, batch id). With all `count` fragments present the frame is decompressed (limit 256 KiB) and forwarded; the order of arrival does not matter. A batch of one fragment needs no state. |
 | Bounds | At most 256 incomplete batches and 2 MiB held (fragment bytes plus the slots of each batch); past either, the oldest incomplete batches are dropped. A batch whose first fragment is 10 s old is dropped. The age is checked when a datagram arrives, not by a timer. A fragment arriving after its batch was dropped starts a new incomplete batch, which ages out as well (it is counted again). |
 | Loss | One lost fragment loses its whole batch (at most 64 KiB of lines). There is no retransmission. |
@@ -92,7 +92,8 @@ counted (`cmqt_flush_log_oversize_records_total`).
 | `log_forwarded`, `log_forward_errors`, `log_queue_dropped` | Batches VictoriaLogs accepted; given up after one retry; dropped because 64 were already waiting. |
 
 The replay window is 128 sequence numbers per sender prefix; the 8 newest
-prefixes are tracked. Loss while the box is down is the outage itself: UDP
+prefixes are tracked. A sender that also relays logs holds two of them (one
+per lane), so they cover four sender restarts. Loss while the box is down is the outage itself: UDP
 has no acknowledgement and the sender cannot see it.
 
 ## Line protocol shape
