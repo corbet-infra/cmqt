@@ -122,8 +122,16 @@ struct Publisher {
     url: String,
     queue: String,
     max_bytes: i64,
+    /// Longest one publish may take, connecting and the confirm included (`None`: no limit).
+    timeout: Option<Duration>,
     chan: Option<Channel>,
 }
+
+/// The error text of a publish that ran into `Publisher::timeout`.
+const PUBLISH_TIMEOUT: &str = "publish timed out";
+/// A log publish waits this long for its confirm. A broker that never answers must not hold a
+/// request thread for good; the sender gets a 503 and sends the request again.
+const LOG_PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Publisher {
     async fn channel(&mut self) -> Result<&Channel, String> {
@@ -143,7 +151,8 @@ impl Publisher {
     fn publish(&mut self, sealed: &[u8]) -> Result<(), String> {
         let h = self.handle.clone();
         let q = self.queue.clone();
-        let r = h.block_on(async {
+        let limit = self.timeout;
+        let attempt = async {
             let ch = self.channel().await?;
             let confirm = ch
                 .basic_publish(
@@ -162,7 +171,15 @@ impl Publisher {
             } else {
                 Err("publish not confirmed".to_string())
             }
-        });
+        };
+        let r = match limit {
+            None => h.block_on(attempt),
+            Some(t) => h.block_on(async {
+                tokio::time::timeout(t, attempt)
+                    .await
+                    .unwrap_or_else(|_| Err(PUBLISH_TIMEOUT.to_string()))
+            }),
+        };
         if r.is_err() {
             self.chan = None;
         }
@@ -237,6 +254,10 @@ struct Drain {
 
 /// Drain a datagram queue: pace, send the already sealed bytes, acknowledge. Each lane runs its
 /// own drain on its own connection; they meet only in the pacer, where metrics go first.
+///
+/// The log drain finishes a started batch before the next one without any logic of its own: a
+/// request publishes the fragments of a batch one after the other under the log lock, the queue is
+/// first in, first out, and this is its only consumer, sending one delivery at a time.
 async fn drain(a: Drain) {
     let Drain {
         url,
@@ -381,12 +402,7 @@ enum LogOut {
         sock: std::net::UdpSocket,
         pacer: Arc<Mutex<Pacer>>,
     },
-    Queue {
-        publisher: Publisher,
-        /// The log drain, started with the first log request (a relay that gets no logs opens no
-        /// connection and declares no queue for them).
-        drain: Option<Drain>,
-    },
+    Queue(Publisher),
 }
 
 pub fn run(mut cfg: Config) -> Result<(), String> {
@@ -445,7 +461,10 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
             logs: false,
             c: counters.clone(),
         }));
-        let log_drain = Drain {
+        // The log lane's drain starts with the process, so log datagrams queued before a restart
+        // go out at once. It is a task of its own: a log queue that cannot be declared is logged
+        // and retried there, and neither the metrics drain nor the start waits for it.
+        rt.spawn(drain(Drain {
             url: url.clone(),
             queue: log_queue.clone(),
             max_bytes: log_max,
@@ -454,25 +473,24 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
             pacer: pacer.clone(),
             logs: true,
             c: counters.clone(),
-        };
+        }));
         (
             Sink::Queue(Publisher {
                 handle: rt.handle().clone(),
                 url: url.clone(),
                 queue,
                 max_bytes: QUEUE_MAX_BYTES,
+                timeout: None,
                 chan: None,
             }),
-            LogOut::Queue {
-                publisher: Publisher {
-                    handle: rt.handle().clone(),
-                    url,
-                    queue: log_queue,
-                    max_bytes: log_max,
-                    chan: None,
-                },
-                drain: Some(log_drain),
-            },
+            LogOut::Queue(Publisher {
+                handle: rt.handle().clone(),
+                url,
+                queue: log_queue,
+                max_bytes: log_max,
+                timeout: Some(LOG_PUBLISH_TIMEOUT),
+                chan: None,
+            }),
         )
     } else {
         (
@@ -1115,14 +1133,6 @@ fn send_logs(frames: &[Vec<u8>], logs: &Mutex<LogState>, c: &Counters) -> u16 {
         batch_id,
         out,
     } = &mut *st;
-    if let LogOut::Queue {
-        publisher,
-        drain: d,
-    } = out
-        && let Some(d) = d.take()
-    {
-        publisher.handle.spawn(drain(d));
-    }
     let start = Instant::now();
     for frame in frames {
         // A 64 KiB batch always fits `MAX_FRAGMENTS`.
@@ -1133,11 +1143,18 @@ fn send_logs(frames: &[Vec<u8>], logs: &Mutex<LogState>, c: &Counters) -> u16 {
         *batch_id = id.wrapping_add(1);
         for (i, data) in pieces {
             match out {
-                LogOut::Queue { publisher, .. } => {
+                LogOut::Queue(publisher) => {
                     let sealed = sealer.seal_fragment(id, i, count, data);
                     if let Err(e) = publisher.publish(&sealed) {
                         eprintln!("cmqt flush: log queue: {e}");
-                        c.add("cmqt_flush_log_queue_errors_total", 1);
+                        c.add(
+                            if e == PUBLISH_TIMEOUT {
+                                "cmqt_flush_log_queue_timeouts_total"
+                            } else {
+                                "cmqt_flush_log_queue_errors_total"
+                            },
+                            1,
+                        );
                         return 503;
                     }
                 }
@@ -1187,6 +1204,29 @@ mod tests {
         assert!(LogSlot::take().is_none());
         drop(a);
         assert!(LogSlot::take().is_some());
+    }
+
+    #[test]
+    fn a_publish_into_a_silent_broker_times_out() {
+        // A listener that accepts and never speaks AMQP.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut p = Publisher {
+            handle: rt.handle().clone(),
+            url: format!("amqp://{}/%2f", l.local_addr().unwrap()),
+            queue: "q".into(),
+            max_bytes: 1 << 20,
+            timeout: Some(Duration::from_millis(300)),
+            chan: None,
+        };
+        let start = Instant::now();
+        assert_eq!(p.publish(b"sealed"), Err(PUBLISH_TIMEOUT.to_string()));
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(p.chan.is_none());
     }
 
     #[test]

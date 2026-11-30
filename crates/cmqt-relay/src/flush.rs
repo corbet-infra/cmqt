@@ -85,8 +85,7 @@ pub struct Config {
     pub metrics_listen: Option<String>,
     /// HTTP mode with `amqp_url`: durable queue of the sealed LOG datagrams (fragments of log
     /// batches, `POST .../v1/logs`), apart from `datagram_queue` and drained only with the rate
-    /// metrics leave unused. Declared by this tool on the first log request. Default
-    /// `relay_log_datagrams`.
+    /// metrics leave unused. Declared (idempotently) by this tool. Default `relay_log_datagrams`.
     pub log_queue: Option<String>,
     /// Cap of `log_queue` in bytes; past it the oldest log datagrams are dropped.
     #[serde(default = "default_log_queue_max_bytes")]
@@ -210,6 +209,10 @@ pub const COUNTERS: &[(&str, &str)] = &[
     (
         "cmqt_flush_log_queue_errors_total",
         "Publishes into the log queue that failed (the request got a 503).",
+    ),
+    (
+        "cmqt_flush_log_queue_timeouts_total",
+        "Publishes into the log queue not confirmed within 10 s (the request got a 503).",
     ),
     (
         "cmqt_flush_log_amqp_errors_total",
