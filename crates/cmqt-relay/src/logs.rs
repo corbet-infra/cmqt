@@ -7,6 +7,7 @@
 
 use crate::metrics::Counters;
 use crate::otlp_logs::{AnyValue, KeyValue, LogRecord, LogsRequest};
+use std::collections::HashSet;
 use std::fmt::Write;
 
 /// Largest JSON line of one record, the terminating newline included.
@@ -169,12 +170,9 @@ fn reserved(key: &str) -> bool {
     matches!(key, "" | "_time" | "_msg" | "_stream")
 }
 
-/// `,"key":"value"`; `prefixed` puts `attr_` before the key.
-fn field(out: &mut String, prefixed: bool, key: &str, val: &str) {
+/// `,"key":"value"`.
+fn field(out: &mut String, key: &str, val: &str) {
     out.push_str(",\"");
-    if prefixed {
-        out.push_str("attr_");
-    }
     esc(out, key, usize::MAX);
     out.push_str("\":\"");
     esc(out, val, usize::MAX);
@@ -209,19 +207,25 @@ enum Rendered {
     Oversize,
 }
 
-/// Renders records into `line`; the buffers are reused from record to record.
-struct Renderer {
+/// Renders records into `line`; the buffers and sets are reused from record to record.
+struct Renderer<'a> {
     received_ns: u64,
     line: String,
     /// Everything after `_msg`, up to and including `}` and the newline.
     rest: String,
     body: String,
     scratch: String,
+    /// A renamed key while it is being made unique.
+    renamed: String,
     /// The current resource's attributes as text, one entry per key (the last one counts).
-    resource: Vec<(String, String)>,
+    resource: Vec<(&'a str, String)>,
+    resource_keys: HashSet<&'a str>,
+    /// The current record's attribute keys, and which attribute is the last of its key.
+    record_keys: HashSet<&'a str>,
+    last_of_key: Vec<bool>,
 }
 
-impl Renderer {
+impl<'a> Renderer<'a> {
     fn new(received_ns: u64) -> Self {
         Renderer {
             received_ns,
@@ -229,33 +233,50 @@ impl Renderer {
             rest: String::new(),
             body: String::new(),
             scratch: String::new(),
+            renamed: String::new(),
             resource: Vec::new(),
+            resource_keys: HashSet::new(),
+            record_keys: HashSet::new(),
+            last_of_key: Vec::new(),
         }
     }
 
-    fn set_resource(&mut self, attrs: &[KeyValue]) {
+    fn set_resource(&mut self, attrs: &'a [KeyValue]) {
         self.resource.clear();
-        for (i, kv) in attrs.iter().enumerate() {
-            if attrs[i + 1..].iter().any(|l| l.key == kv.key) {
-                continue;
+        self.resource_keys.clear();
+        // Backwards, so the last of two equal keys is the one seen first; then back in order.
+        for kv in attrs.iter().rev() {
+            if self.resource_keys.insert(&kv.key) {
+                let v = text(kv.value.as_ref(), &mut self.scratch).to_string();
+                self.resource.push((&kv.key, v));
             }
-            let v = text(kv.value.as_ref(), &mut self.scratch).to_string();
-            self.resource.push((kv.key.clone(), v));
         }
+        self.resource.reverse();
     }
 
     /// The fields after `_msg`. A record attribute wins over a resource attribute of the same key,
-    /// and the last of two equal record keys counts. An attribute named like a field this line
-    /// itself carries (`severity`, `scope`, `trace_id`, `span_id`, `truncated`) is prefixed like a
-    /// reserved name, so a line never has one key twice.
-    fn rest(&mut self, r: &LogRecord, scope: &str, truncating: bool) {
+    /// and the last of two equal keys counts. A key VictoriaLogs reserves, and one named like a
+    /// field this line itself carries (`severity`, `scope`, `trace_id`, `span_id`, `truncated`),
+    /// gets the prefix `attr_`, repeated until no other attribute of the line has that name: a
+    /// line never has one key twice.
+    fn rest(&mut self, r: &'a LogRecord, scope: &str, truncating: bool) {
         let Self {
             rest: out,
             scratch,
+            renamed,
             resource,
+            resource_keys,
+            record_keys,
+            last_of_key,
             ..
         } = self;
         out.clear();
+        record_keys.clear();
+        last_of_key.clear();
+        last_of_key.resize(r.attributes.len(), false);
+        for (i, kv) in r.attributes.iter().enumerate().rev() {
+            last_of_key[i] = record_keys.insert(&kv.key);
+        }
         let severity = if r.severity_text.is_empty() {
             severity_name(r.severity_number)
         } else {
@@ -268,23 +289,46 @@ impl Renderer {
             (!r.span_id.is_empty(), "span_id"),
             (truncating, TRUNCATED),
         ];
-        let prefixed = |k: &str| reserved(k) || own.iter().any(|(on, name)| *on && *name == k);
+        // The name a key is written under. A renamed key cannot meet another renamed one (they
+        // differ after the prefixes) nor a field of the line; only an attribute's own name.
+        let name = |k: &'a str, renamed: &mut String| -> bool {
+            if !reserved(k) && !own.iter().any(|(on, name)| *on && *name == k) {
+                return false;
+            }
+            renamed.clear();
+            renamed.push_str("attr_");
+            renamed.push_str(k);
+            while record_keys.contains(renamed.as_str()) || resource_keys.contains(renamed.as_str())
+            {
+                renamed.insert_str(0, "attr_");
+            }
+            true
+        };
         if let Some(s) = severity {
-            field(out, false, "severity", s);
+            field(out, "severity", s);
         }
         for (k, v) in resource.iter() {
-            if !r.attributes.iter().any(|a| a.key == *k) {
-                field(out, prefixed(k), k, v);
+            if !record_keys.contains(k) {
+                let key = if name(k, renamed) {
+                    renamed.as_str()
+                } else {
+                    k
+                };
+                field(out, key, v);
             }
         }
-        for (i, kv) in r.attributes.iter().enumerate() {
-            if !r.attributes[i + 1..].iter().any(|l| l.key == kv.key) {
-                let v = text(kv.value.as_ref(), scratch);
-                field(out, prefixed(&kv.key), &kv.key, v);
+        for (kv, last) in r.attributes.iter().zip(last_of_key.iter()) {
+            if *last {
+                let key = if name(&kv.key, renamed) {
+                    renamed.as_str()
+                } else {
+                    kv.key.as_str()
+                };
+                field(out, key, text(kv.value.as_ref(), scratch));
             }
         }
         if !scope.is_empty() {
-            field(out, false, "scope", scope);
+            field(out, "scope", scope);
         }
         for (name, id) in [("trace_id", &r.trace_id), ("span_id", &r.span_id)] {
             if !id.is_empty() {
@@ -294,13 +338,13 @@ impl Renderer {
             }
         }
         if truncating {
-            field(out, false, TRUNCATED, "1");
+            field(out, TRUNCATED, "1");
         }
         out.push_str("}\n");
     }
 
     /// One record into `self.line` (newline included).
-    fn render(&mut self, r: &LogRecord, scope: &str) -> Rendered {
+    fn render(&mut self, r: &'a LogRecord, scope: &str) -> Rendered {
         let ns = match (r.time_unix_nano, r.observed_time_unix_nano) {
             (0, 0) => self.received_ns,
             (0, o) => o,
@@ -703,6 +747,50 @@ mod tests {
         );
         assert_eq!(l[0]["severity"], "notice");
         assert!(l[1].get("severity").is_none());
+    }
+
+    #[test]
+    fn a_renamed_key_never_meets_an_attribute_of_that_name() {
+        let rec = LogRecord {
+            time_unix_nano: 1,
+            severity_number: 9,
+            attributes: vec![
+                kv("attr_severity", s("already there")),
+                kv("severity", s("renamed twice")),
+                kv("", s("empty key")),
+                kv("attr_", s("named attr_")),
+                kv("attr__msg", s("record has it")),
+            ],
+            ..Default::default()
+        };
+        // The resource holds the single-prefix names of two more reserved keys.
+        let res = vec![
+            kv("_msg", s("from resource")),
+            kv("_stream", s("st")),
+            kv("attr__stream", s("resource has it")),
+            kv("attr_attr__stream", s("and this")),
+        ];
+        let line = raw(&request(res, "", vec![rec]), 0).0.concat();
+        let v: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "_time": "1970-01-01T00:00:00.000000001Z",
+                "_msg": "",
+                "severity": "INFO",
+                "attr_attr__msg": "from resource",
+                "attr_attr_attr__stream": "st",
+                "attr__stream": "resource has it",
+                "attr_attr__stream": "and this",
+                "attr_severity": "already there",
+                "attr_attr_severity": "renamed twice",
+                "attr_attr_": "empty key",
+                "attr_": "named attr_",
+                "attr__msg": "record has it",
+            })
+        );
+        let text = String::from_utf8(line).unwrap();
+        assert_eq!(text.matches("\":\"").count(), v.as_object().unwrap().len());
     }
 
     #[test]
