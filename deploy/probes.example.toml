@@ -1,0 +1,12 @@
+# Outside probes of cmqt flush (HTTP mode): `probes_file` in the flush config points here.
+# Read again when the file changes; a bad file keeps the previous list. See docs/relay-probes.md.
+[defaults]
+interval_s = 60
+timeout_s = 10
+user_agent = "corbet-o11y-probe/1"
+
+[[probe]]
+software = "immich"
+host = "immich.corbet.ch"       # HTTPS on 443
+# path = "/"
+# expect = "below-500"          # or "200", "below-400"

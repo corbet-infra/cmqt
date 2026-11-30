@@ -10,3 +10,8 @@ burst = 20
 # With amqp_url the sealed log datagrams wait in a queue of their own:
 # log_queue = "relay_log_datagrams"
 # log_queue_max_bytes = 67108864              # past it the oldest log datagrams are dropped
+# Public HTTPS names checked from this host; the results travel as metrics (docs/relay-probes.md):
+# probes_file = "/home/user/relay/probes.toml"
+# This process's counters as series every 60 s (tag job="relay"); on unless:
+# [self_metrics]
+# enabled = false
