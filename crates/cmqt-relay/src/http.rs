@@ -618,6 +618,7 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
     let own = Emitter {
         state: state.clone(),
         c: counters.clone(),
+        gate: Arc::default(),
     };
     if let Some(path) = cfg.probes_file.clone() {
         let own = own.clone();
@@ -1107,23 +1108,69 @@ fn messages(
 struct Emitter {
     state: Arc<Mutex<State>>,
     c: Arc<Counters>,
+    gate: Arc<Gate>,
+}
+
+/// After a failed batch of the relay's own lines, further ones are dropped for this long.
+const OWN_BACKOFF: Duration = Duration::from_secs(30);
+
+/// Lets one batch of the relay's own lines at a time towards the state lock, and none shortly
+/// after a failure. While the broker is down a publish can take long with that lock held; the
+/// relay's own batches must not line up there in front of the devices' requests.
+#[derive(Default)]
+struct Gate {
+    busy: std::sync::atomic::AtomicBool,
+    failed: Mutex<Option<Instant>>,
+}
+
+impl Gate {
+    /// `true`: go ahead, and call `leave` afterwards. `false`: drop the batch.
+    fn enter(&self, now: Instant) -> bool {
+        use std::sync::atomic::Ordering;
+        if self.busy.swap(true, Ordering::Acquire) {
+            return false;
+        }
+        let recent =
+            lock(&self.failed).is_some_and(|t| now.saturating_duration_since(t) < OWN_BACKOFF);
+        if recent {
+            self.busy.store(false, Ordering::Release);
+        }
+        !recent
+    }
+
+    fn leave(&self, ok: bool, now: Instant) {
+        *lock(&self.failed) = (!ok).then_some(now);
+        self.busy.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Whose datagrams are handed over: a device's request, or the relay's own lines (probe results,
+/// its counters). The road is the same; only the error counters differ, so the devices' loss
+/// counters never contain the relay's own batches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Device,
+    Own,
 }
 
 impl Emitter {
-    /// Pack, seal and hand over like a device's converted request. Nothing is kept on failure:
-    /// the next round brings new values.
+    /// Pack, seal and hand over like a device's converted request. Nothing is kept: a batch that
+    /// may not go now (`Gate`) or fails is dropped and counted, the next round brings new values.
     fn emit(&self, lines: &[String]) {
+        if !self.gate.enter(Instant::now()) {
+            self.c.add("cmqt_flush_internal_dropped_total", 1);
+            return;
+        }
         let (packed, oversize) = crate::influx::pack_zstd(lines, wire::MAX_PAYLOAD);
         self.c.add("cmqt_flush_oversize_lines_total", oversize);
-        if hand_over(&packed, &self.state, &self.c) != 200 {
-            self.c.add("cmqt_flush_internal_send_errors_total", 1);
-        }
+        let ok = hand_over(&packed, &self.state, &self.c, Origin::Own) == 200;
+        self.gate.leave(ok, Instant::now());
     }
 }
 
 /// A device's request: hand its datagrams over and count it.
 fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
-    let status = hand_over(dg, state, c);
+    let status = hand_over(dg, state, c, Origin::Device);
     if status == 200 {
         c.add("cmqt_flush_messages_total", 1);
     }
@@ -1132,7 +1179,17 @@ fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
 
 /// Seal and hand over, in order: sealing and publishing share one lock so the queue keeps the
 /// sequence order.
-fn hand_over(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
+fn hand_over(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters, origin: Origin) -> u16 {
+    let (queue_errors, send_errors) = match origin {
+        Origin::Device => (
+            "cmqt_flush_queue_errors_total",
+            "cmqt_flush_send_errors_total",
+        ),
+        Origin::Own => (
+            "cmqt_flush_internal_send_errors_total",
+            "cmqt_flush_internal_send_errors_total",
+        ),
+    };
     let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
     let State { sealer, sink } = &mut *st;
     for p in dg {
@@ -1141,7 +1198,7 @@ fn hand_over(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
             Sink::Queue(q) => {
                 if let Err(e) = q.publish(&sealed) {
                     eprintln!("cmqt flush: queue: {e}");
-                    c.add("cmqt_flush_queue_errors_total", 1);
+                    c.add(queue_errors, 1);
                     return 503;
                 }
             }
@@ -1156,11 +1213,11 @@ fn hand_over(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
                         c.add("cmqt_flush_bytes_total", sealed.len() as u64);
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        c.add("cmqt_flush_send_errors_total", 1)
+                        c.add(send_errors, 1)
                     }
                     Err(e) => {
                         eprintln!("cmqt flush: send: {e}");
-                        c.add("cmqt_flush_send_errors_total", 1);
+                        c.add(send_errors, 1);
                         return 503;
                     }
                 }
@@ -1274,6 +1331,74 @@ mod tests {
         assert_eq!(p.publish(b"sealed"), Err(PUBLISH_TIMEOUT.to_string()));
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(p.chan.is_none());
+    }
+
+    #[test]
+    fn own_batches_go_one_at_a_time_and_pause_after_a_failure() {
+        let g = Gate::default();
+        let t0 = Instant::now();
+        assert!(g.enter(t0));
+        // One is on its way: the next is dropped, not queued.
+        assert!(!g.enter(t0));
+        g.leave(true, t0);
+        assert!(g.enter(t0));
+        g.leave(false, t0);
+        // Just failed: dropped until the pause is over, then one tries again.
+        assert!(!g.enter(t0 + Duration::from_secs(1)));
+        assert!(!g.enter(t0 + OWN_BACKOFF - Duration::from_millis(1)));
+        assert!(g.enter(t0 + OWN_BACKOFF));
+        g.leave(true, t0 + OWN_BACKOFF);
+        assert!(g.enter(t0 + OWN_BACKOFF));
+    }
+
+    #[test]
+    fn a_failed_own_batch_stays_out_of_the_device_error_counters() {
+        use chacha20poly1305::KeyInit;
+        // A broker that is not there: the port of a closed listener.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let state = Arc::new(Mutex::new(State {
+            sealer: Sealer::new(
+                chacha20poly1305::ChaCha20Poly1305::new_from_slice(&[1; 32]).unwrap(),
+            ),
+            sink: Sink::Queue(Publisher {
+                handle: rt.handle().clone(),
+                url: format!("amqp://127.0.0.1:{port}/%2f"),
+                queue: "q".into(),
+                max_bytes: 1 << 20,
+                timeout: Some(Duration::from_secs(5)),
+                chan: None,
+            }),
+        }));
+        let c = Counters::new(COUNTERS);
+        let own = Emitter {
+            state: state.clone(),
+            c: c.clone(),
+            gate: Arc::default(),
+        };
+        let lines = vec!["corbet_probe_up,host=a,software=b value=1 1".to_string()];
+        own.emit(&lines);
+        assert_eq!(c.get("cmqt_flush_internal_send_errors_total"), 1);
+        assert_eq!(c.get("cmqt_flush_queue_errors_total"), 0);
+        assert_eq!(c.get("cmqt_flush_send_errors_total"), 0);
+        // Right after the failure the next own batch is dropped without touching the queue.
+        own.emit(&lines);
+        assert_eq!(c.get("cmqt_flush_internal_dropped_total"), 1);
+        assert_eq!(c.get("cmqt_flush_internal_send_errors_total"), 1);
+        // A device's request still counts where it always did.
+        let (packed, _) = crate::influx::pack_zstd(&lines, wire::MAX_PAYLOAD);
+        assert_eq!(send(&packed, &state, &c), 503);
+        assert_eq!(c.get("cmqt_flush_queue_errors_total"), 1);
+        assert_eq!(c.get("cmqt_flush_internal_send_errors_total"), 1);
+        assert_eq!(c.get("cmqt_flush_messages_total"), 0);
     }
 
     #[test]

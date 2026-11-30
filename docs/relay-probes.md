@@ -46,7 +46,7 @@ Series, each with the tags `software` and `host`:
 | `dns` | The name did not resolve. |
 | `connect` | No address accepted the TCP connection. |
 | `tls` | The handshake failed: untrusted or expired certificate, wrong name, protocol error. |
-| `timeout` | `timeout_s` ran out while connecting, in the handshake or waiting for the status line. |
+| `timeout` | `timeout_s` ran out while connecting, in the handshake or waiting for the status line. The deadline is absolute: every read and write gets only the time left, so a server that trickles bytes cannot stretch it. |
 | `status` | The status does not match `expect`, or the answer was not HTTP (status 0). |
 
 Known limit: the name lookup is the system resolver's and is not cut short by `timeout_s`; a
@@ -66,8 +66,17 @@ be queried on the box. With them, once the governor has measured:
 | `cmqt_flush_rss_bytes` | Resident memory of the relay processes, as the governor sums it. |
 | `cmqt_flush_cache_bytes` | Size of the history cache; left out when the cache is off. |
 
-On by default; `[self_metrics] enabled = false` in the flush config turns it off. A batch that
-cannot be handed over (queue or socket error) is dropped and counted in
-`cmqt_flush_internal_send_errors_total`; the next round carries the current values anyway.
+On by default; `[self_metrics] enabled = false` in the flush config turns it off.
+
+## When the relay's own lines cannot be sent
+
+This holds for probe results and for the relay's own series. A batch that cannot be handed over
+(queue or socket error) is dropped and counted in `cmqt_flush_internal_send_errors_total` only,
+never in `cmqt_flush_queue_errors_total` or `cmqt_flush_send_errors_total`: those stay the
+devices' losses. One such batch is handed over at a time; one that comes while another is still on
+its way, or within 30 s of a failed one, is dropped unsent and counted in
+`cmqt_flush_internal_dropped_total`, so during a broker outage the relay's own lines do not line
+up in front of the devices' requests. The next round carries the current values anyway. A probe
+that ends in a panic frees its place and is counted in `cmqt_flush_probe_panics_total`.
 Batches of the relay's own lines do not count into `cmqt_flush_messages_total`; their datagrams
 count into `cmqt_flush_datagrams_total` like any other.

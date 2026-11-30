@@ -235,8 +235,16 @@ pub const COUNTERS: &[(&str, &str)] = &[
         "Changes of the probes file that were unreadable or malformed (the previous list stayed).",
     ),
     (
+        "cmqt_flush_probe_panics_total",
+        "Probes that ended in a panic (no result was emitted).",
+    ),
+    (
+        "cmqt_flush_internal_dropped_total",
+        "Batches of the relay's own metrics dropped unsent: another was still being handed over, or one failed within the last 30 s.",
+    ),
+    (
         "cmqt_flush_internal_send_errors_total",
-        "Batches of the relay's own metrics (probes, counters) that could not be handed over.",
+        "Batches of the relay's own metrics (probes, counters) that could not be handed over; not in the queue or send errors.",
     ),
     (
         "cmqt_flush_log_amqp_errors_total",
