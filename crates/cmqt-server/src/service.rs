@@ -3,6 +3,7 @@
 //! Outgoing bytes are the budget of the box (1 GB/month free egress, charter D50): a tile is published only when its displayed value or state
 //! changes (retained, so nothing is resent), `_online` is the only heartbeat (every 120 s), `_focus` goes out only when the set changes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -36,6 +37,29 @@ struct Link {
     expiry: u32,
     last_online: Option<(Instant, String)>,
     online_every: Duration,
+    /// Relative topics the current board publishes on this tree (rebuilt by every evaluation); the sweep keeps these.
+    wanted: HashSet<String>,
+    /// A clean-up of retained topics of removed boards is due (after a connect or a new board).
+    clean_due: bool,
+}
+
+/// Connection options shared by the main connection and the clean-up sweep: broker address or WebSocket URL, keep-alive, credentials.
+fn base_options(cfg: &Config, client_id: String) -> MqttOptions {
+    let mut opts = MqttOptions::new(client_id, &cfg.broker_host, cfg.broker_port);
+    opts.set_keep_alive(Duration::from_secs(120));
+    if let Some(url) = &cfg.broker_url {
+        opts = MqttOptions::new(opts.client_id(), url, 443);
+        // Measured 2026-11-15: alwaysdata's proxy closes a WebSocket after 60 s without traffic
+        // (keep-alive 120 and 60 both dropped every ~61 s and republished everything each time,
+        // about 0.7 MB per hour); 30 s holds the connection (idle cost about 0.4 MB per day).
+        opts.set_keep_alive(Duration::from_secs(30));
+        opts.set_transport(rumqttc::Transport::wss_with_default_config());
+    }
+    if let (Some(u), Some(f)) = (&cfg.broker_user, &cfg.broker_password_file) {
+        let pw = std::fs::read_to_string(f).unwrap_or_default();
+        opts.set_credentials(u, pw.lines().next().unwrap_or("").trim());
+    }
+    opts
 }
 
 /// The single connection (it carries both trees). Its last will marks the INTERNAL tree offline; the public tree's `_online` is taken down by the
@@ -44,24 +68,7 @@ fn connect(cfg: &Config) -> Vec<Link> {
     let expiry = (3 * cfg.online_every_s).min(u32::MAX as u64) as u32;
     let tree = Tree::Internal;
     {
-        let mut opts = MqttOptions::new(
-            format!("cmqt-server-{}", std::process::id()),
-            &cfg.broker_host,
-            cfg.broker_port,
-        );
-        opts.set_keep_alive(Duration::from_secs(120));
-        if let Some(url) = &cfg.broker_url {
-            opts = MqttOptions::new(opts.client_id(), url, 443);
-            // Measured 2026-11-15: alwaysdata's proxy closes a WebSocket after 60 s without traffic
-            // (keep-alive 120 and 60 both dropped every ~61 s and republished everything each time,
-            // about 0.7 MB per hour); 30 s holds the connection (idle cost about 0.4 MB per day).
-            opts.set_keep_alive(Duration::from_secs(30));
-            opts.set_transport(rumqttc::Transport::wss_with_default_config());
-        }
-        if let (Some(u), Some(f)) = (&cfg.broker_user, &cfg.broker_password_file) {
-            let pw = std::fs::read_to_string(f).unwrap_or_default();
-            opts.set_credentials(u, pw.lines().next().unwrap_or("").trim());
-        }
+        let mut opts = base_options(cfg, format!("cmqt-server-{}", std::process::id()));
         let will_topic = format!("{}{}", tree.prefix(), topic::ONLINE);
         let will = serde_json::to_vec(&Online::offline()).unwrap_or_default();
         opts.set_last_will(LastWill::new(
@@ -93,6 +100,8 @@ fn connect(cfg: &Config) -> Vec<Link> {
                 expiry,
                 last_online: None,
                 online_every: Duration::from_secs(cfg.online_every_s),
+                wanted: HashSet::new(),
+                clean_due: true,
             })
             .collect()
     }
@@ -132,6 +141,7 @@ impl Link {
     }
 
     fn put<T: serde::Serialize>(&mut self, rel_topic: &str, value: &T, fingerprint: &str) {
+        self.wanted.insert(rel_topic.to_string());
         if self.tracker.should_publish(rel_topic, fingerprint)
             && let Ok(p) = serde_json::to_vec(value)
         {
@@ -214,6 +224,7 @@ fn evaluate(
     degraded: Option<&'static str>,
     now: u64,
 ) {
+    link.wanted.clear();
     let tree_board = board.tree(link.tree);
     let mismatch = matches!(gen_state, Gen::Mismatch);
     let mut statuses = Vec::new();
@@ -286,6 +297,122 @@ fn evaluate(
     }
 }
 
+/// Topics under a tree that this server publishes besides the tiles and layouts of the board (they are never cleared), or that another party owns.
+/// Owned here: the tree-level `_online` and `_playlist`, the internal `_focus` and the kiosk feed `srv/_system`. They are listed statically because
+/// `_focus` and `srv/_system` are published only when their content changes, so an evaluation does not always touch them.
+fn owned_statically(rel: &str) -> bool {
+    matches!(
+        rel,
+        topic::ONLINE | topic::PLAYLIST | "_focus" | "srv/_system"
+    ) ||
+    // `_maintenance` is published by cmqt-relay (maintpub.rs, `public/_maintenance` and `internal/_maintenance`): not ours, never cleared.
+    rel == "_maintenance"
+}
+
+/// The retained topics (full names) that no board publishes any more: everything collected that is neither wanted nor owned by someone else.
+fn stale_topics<'a>(
+    collected: impl IntoIterator<Item = &'a str>,
+    wanted: &[(Tree, HashSet<String>)],
+) -> Vec<String> {
+    let mut out: Vec<String> = collected
+        .into_iter()
+        .filter(|full| {
+            wanted.iter().any(|(tree, set)| {
+                full.strip_prefix(tree.prefix())
+                    .is_some_and(|rel| !owned_statically(rel) && !set.contains(rel))
+            })
+        })
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Clear retained topics that the current boards no longer publish (a removed device leaves its tiles on the broker otherwise). Subscribes to
+/// `<tree>/#` on a short-lived connection of its own, collects what arrives with the retain flag set (live forwards have it cleared), unsubscribes and
+/// disconnects at once: the subscription must not receive the server's own tile traffic (egress budget). Stale topics get an empty retained
+/// publish through the main client. Returns how many were cleared.
+async fn sweep(
+    cfg: &Config,
+    client: &AsyncClient,
+    wanted: &[(Tree, HashSet<String>)],
+) -> Result<usize, String> {
+    /// No retained message for this long after the last one: the set is complete (MQTT has no end marker).
+    const QUIET: Duration = Duration::from_millis(1500);
+    const LIMIT: Duration = Duration::from_secs(15);
+    let (sweeper, mut ev) = AsyncClient::new(
+        base_options(cfg, format!("cmqt-sweep-{}", std::process::id())),
+        64,
+    );
+    let filters: Vec<String> = wanted
+        .iter()
+        .map(|(t, _)| format!("{}#", t.prefix()))
+        .collect();
+    for f in &filters {
+        sweeper
+            .subscribe(f, QoS::AtMostOnce)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let end = Instant::now() + LIMIT;
+    let mut collected: HashSet<String> = HashSet::new();
+    let mut subacks = 0;
+    let mut last = Instant::now();
+    loop {
+        let wait = if subacks >= filters.len() {
+            QUIET.saturating_sub(last.elapsed())
+        } else {
+            end.saturating_duration_since(Instant::now())
+        };
+        if wait.is_zero() || Instant::now() >= end {
+            if subacks >= filters.len() {
+                break;
+            }
+            return Err("no SUBACK in time".into());
+        }
+        match tokio::time::timeout(wait, ev.poll()).await {
+            Err(_) => continue,
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(Event::Incoming(Packet::SubAck(_)))) => {
+                subacks += 1;
+                last = Instant::now();
+            }
+            Ok(Ok(Event::Incoming(Packet::Publish(p)))) => {
+                // An empty retained payload is a deletion marker, not a topic; a live forward is not retained.
+                if p.retain && !p.payload.is_empty() {
+                    collected.insert(String::from_utf8_lossy(&p.topic).to_string());
+                    last = Instant::now();
+                }
+            }
+            Ok(Ok(_)) => {}
+        }
+    }
+    for f in &filters {
+        let _ = sweeper.unsubscribe(f).await;
+    }
+    let mut unacks = 0;
+    let done = Instant::now() + Duration::from_secs(3);
+    while unacks < filters.len() {
+        let left = done.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(left, ev.poll()).await {
+            Ok(Ok(Event::Incoming(Packet::UnsubAck(_)))) => unacks += 1,
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    let _ = sweeper.disconnect().await;
+    let stale = stale_topics(collected.iter().map(String::as_str), wanted);
+    let mut cleared = 0;
+    for t in stale {
+        match client.try_publish(t.clone(), QoS::AtLeastOnce, true, Vec::<u8>::new()) {
+            Ok(()) => cleared += 1,
+            Err(e) => eprintln!("cmqt-server: clearing {t} dropped: {e}"),
+        }
+    }
+    Ok(cleared)
+}
+
 pub async fn run(cfg: Config) -> Result<(), String> {
     let manifest = cfg.dashboards_dir.join("manifest.json");
     let mut board = dashboard::load(&cfg.dashboards_dir)?;
@@ -354,7 +481,10 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 Ok(b) => {
                     eprintln!("cmqt-server: new generation {}", b.generation);
                     board = b;
-                    links.iter_mut().for_each(|l| l.tracker.clear());
+                    links.iter_mut().for_each(|l| {
+                        l.tracker.clear();
+                        l.clean_due = true;
+                    });
                 }
                 Err(e) => eprintln!("cmqt-server: new dashboards rejected, keeping old: {e}"),
             },
@@ -399,6 +529,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 link.seen_connects = connects;
                 link.tracker.clear();
                 link.last_online = None;
+                link.clean_due = true;
             }
             evaluate(
                 &cfg,
@@ -409,6 +540,23 @@ pub async fn run(cfg: Config) -> Result<(), String> {
                 degraded,
                 now,
             );
+        }
+        if links.iter().any(|l| l.clean_due)
+            && !matches!(gen_state, Gen::Mismatch)
+            && let Some(first) = links.first()
+        {
+            let client = first.client.clone();
+            let wanted: Vec<(Tree, HashSet<String>)> =
+                links.iter().map(|l| (l.tree, l.wanted.clone())).collect();
+            match sweep(&cfg, &client, &wanted).await {
+                Ok(n) => {
+                    if n > 0 {
+                        eprintln!("cmqt-server: cleared {n} retained topics of removed boards");
+                    }
+                    links.iter_mut().for_each(|l| l.clean_due = false);
+                }
+                Err(e) => eprintln!("cmqt-server: retained clean-up postponed: {e}"),
+            }
         }
     }
     // Clean shutdown: a normal DISCONNECT does not fire the will, so say it.
@@ -489,5 +637,28 @@ mod tests {
         assert_eq!(degraded_reason(&b, Some(&ok), None), None);
         // a board without tiles records nothing: an empty answer is no sign of broken rules
         assert_eq!(degraded_reason(&board(false), Some(&empty), None), None);
+    }
+
+    #[test]
+    fn stale_topics_keep_wanted_owned_and_foreign() {
+        let wanted = vec![
+            (Tree::Public, HashSet::from(["srv/ram".to_string()])),
+            (Tree::Internal, HashSet::from(["srv/ram".to_string()])),
+        ];
+        let got = stale_topics(
+            [
+                "public/srv/ram",
+                "public/gone/alive",
+                "public/_maintenance",
+                "public/_online",
+                "internal/_focus",
+                "internal/srv/_system",
+                "internal/gone/_layout",
+                "internal/_maintenance",
+                "elsewhere/x",
+            ],
+            &wanted,
+        );
+        assert_eq!(got, ["internal/gone/_layout", "public/gone/alive"]);
     }
 }

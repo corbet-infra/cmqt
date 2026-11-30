@@ -69,7 +69,7 @@ impl Broker {
         std::fs::write(
             &conf,
             format!(
-                "per_listener_settings true\npersistence false\n\
+                "per_listener_settings true\npersistence false\nsys_interval 1\n\
                  listener {port} 127.0.0.1\nallow_anonymous true\n\
                  listener {mounted_port} 127.0.0.1\nallow_anonymous true\nmount_point public/\nacl_file {acl}\n"
             ),
@@ -900,4 +900,120 @@ async fn a_failing_pipeline_check_is_its_own_reason() {
             .is_some_and(|m| m.payload["s"] == "ok")
     })
     .await;
+}
+
+/// Retain `payload` on `topic` through a short-lived client (waits for the PubAck).
+async fn retain(port: u16, topic: &str, payload: &str) {
+    let mut o = MqttOptions::new(format!("seed-{}-{port}", free_port()), "127.0.0.1", port);
+    o.set_keep_alive(Duration::from_secs(5));
+    let (client, mut ev) = AsyncClient::new(o, 10);
+    client
+        .publish(topic, QoS::AtLeastOnce, true, payload.as_bytes().to_vec())
+        .await
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < end {
+        if let Ok(Ok(Event::Incoming(Packet::PubAck(_)))) =
+            tokio::time::timeout(Duration::from_secs(1), ev.poll()).await
+        {
+            break;
+        }
+    }
+    let _ = client.disconnect().await;
+}
+
+/// Retained topics visible under `filter` right now: a one-shot subscriber that disconnects for good (a `Watcher` would reconnect).
+async fn retained_now(port: u16, filter: &str) -> Vec<String> {
+    let mut o = MqttOptions::new(format!("once-{}-{port}", free_port()), "127.0.0.1", port);
+    o.set_keep_alive(Duration::from_secs(5));
+    let (client, mut ev) = AsyncClient::new(o, 10);
+    client.subscribe(filter, QoS::AtMostOnce).await.unwrap();
+    let mut t: Vec<String> = Vec::new();
+    let end = Instant::now() + Duration::from_millis(800);
+    while Instant::now() < end {
+        if let Ok(Ok(Event::Incoming(Packet::Publish(p)))) =
+            tokio::time::timeout(end - Instant::now(), ev.poll()).await
+            && p.retain
+        {
+            t.push(String::from_utf8_lossy(&p.topic).to_string());
+        }
+    }
+    let _ = client.disconnect().await;
+    for _ in 0..5 {
+        if tokio::time::timeout(Duration::from_millis(200), ev.poll())
+            .await
+            .is_err_and(|_| true)
+        {
+            break;
+        }
+    }
+    t.sort();
+    t.dedup();
+    t
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clears_retained_topics_of_removed_boards() {
+    let dir = scratch("clear");
+    let (p, mp) = (free_port(), free_port());
+    let mut broker = Broker::start(&dir, p, mp);
+    let vm = Vm::start();
+    let stale = [
+        "public/gone-0/alive",
+        "internal/gone-3/_layout",
+        "internal/gone-3/ram",
+    ];
+    for t in stale {
+        retain(broker.port, t, "{\"d\":\"x\"}").await;
+    }
+    retain(broker.port, "public/_maintenance", "{\"m\":1}").await;
+    retain(broker.port, "internal/_maintenance", "{\"m\":1}").await;
+    let _server = Server::start(&dir, broker.port, &vm, 1, "");
+    let sys = Watcher::new(broker.port, "$SYS/broker/clients/connected").await;
+    let w = Watcher::new(broker.port, "internal/srv/ram").await;
+    w.wait_for("board", |w| w.last("internal/srv/ram").is_some())
+        .await;
+    // (2) current boards and `_maintenance` stay; (1) the removed boards are gone
+    let wait_end = Instant::now() + Duration::from_secs(15);
+    let have = loop {
+        let have = retained_now(broker.port, "#").await;
+        if !have.iter().any(|t| stale.contains(&t.as_str())) || Instant::now() > wait_end {
+            break have;
+        }
+    };
+    for t in stale {
+        assert!(!have.iter().any(|h| h == t), "{t} not cleared: {have:?}");
+    }
+    for keep in [
+        "public/_maintenance",
+        "internal/_maintenance",
+        "internal/srv/ram",
+        "internal/srv/_layout",
+        "internal/_playlist",
+    ] {
+        assert!(have.iter().any(|h| h == keep), "{keep} lost: {have:?}");
+    }
+    // (3) the sweep connection is gone again: only the server and the two watchers (and no seed client) stay connected
+    // (3) the sweep connection is closed again: only the server, `sys` and `w` stay connected (the main connection never subscribes)
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let last = sys
+        .last("$SYS/broker/clients/connected")
+        .and_then(|m| m.payload.as_u64());
+    assert_eq!(last, Some(3), "sweep connection still open");
+    // (4) a reconnect repeats the clean-up (the restarted broker has no retained data; seed a removed board at once)
+    broker.restart();
+    retain(broker.port, "public/gone-0/alive", "{\"d\":\"x\"}").await;
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let have = retained_now(broker.port, "public/#").await;
+        if have.iter().any(|t| t == "public/_online")
+            && !have.iter().any(|t| t == "public/gone-0/alive")
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < end,
+            "not cleared after reconnect: {have:?}"
+        );
+    }
 }
