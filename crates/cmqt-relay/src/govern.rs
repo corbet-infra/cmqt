@@ -11,6 +11,12 @@ const TICKS: f64 = 100.0;
 pub const RAM_MARGIN: usize = 8 << 20;
 /// Request pacing in milliseconds, set by the CPU governor and slept by the ingest handler.
 pub static DELAY_MS: AtomicU64 = AtomicU64::new(0);
+/// The governor's last measurements, for the relay's own series: the CPU share in thousandths of
+/// a core, the total resident memory and the history cache size in bytes. `u64::MAX`: not measured
+/// (yet, or the cache is off).
+pub static CPU_SHARE_MILLI: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static RSS_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+pub static CACHE_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
 const MAX_DELAY_MS: u64 = 3000;
 
 pub fn delay() -> std::time::Duration {

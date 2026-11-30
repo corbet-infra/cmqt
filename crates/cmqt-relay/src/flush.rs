@@ -94,6 +94,18 @@ pub struct Config {
     /// only with what metrics do not use.
     #[serde(default = "default_log_rate")]
     pub log_rate_pps: f64,
+    /// HTTP mode: TOML file listing public HTTPS names to check from this host (see
+    /// `docs/relay-probes.md`); read again when it changes. Unset: no probing.
+    pub probes_file: Option<String>,
+    /// HTTP mode: the counters of this process as series, every 60 s. On unless
+    /// `[self_metrics] enabled = false`.
+    pub self_metrics: Option<SelfMetrics>,
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(deny_unknown_fields)]
+pub struct SelfMetrics {
+    pub enabled: bool,
 }
 fn default_log_queue_max_bytes() -> u64 {
     64 << 20
@@ -213,6 +225,18 @@ pub const COUNTERS: &[(&str, &str)] = &[
     (
         "cmqt_flush_log_queue_timeouts_total",
         "Publishes into the log queue not confirmed within 10 s (the request got a 503).",
+    ),
+    (
+        "cmqt_flush_probes_total",
+        "Outside probes run (one HTTPS request each).",
+    ),
+    (
+        "cmqt_flush_probe_config_errors_total",
+        "Changes of the probes file that were unreadable or malformed (the previous list stayed).",
+    ),
+    (
+        "cmqt_flush_internal_send_errors_total",
+        "Batches of the relay's own metrics (probes, counters) that could not be handed over.",
     ),
     (
         "cmqt_flush_log_amqp_errors_total",
@@ -438,5 +462,20 @@ mod tests {
         .unwrap();
         assert_eq!(new.log_queue.as_deref(), Some("q"));
         assert_eq!((new.log_queue_max_bytes, new.log_rate_pps), (1 << 20, 20.0));
+    }
+
+    #[test]
+    fn probes_and_self_metrics_keys_are_optional() {
+        let base = "key_file = \"/k\"\ntarget = \"[::1]:9514\"\n";
+        let old: Config = toml::from_str(base).unwrap();
+        assert!(old.probes_file.is_none());
+        // Self-metrics are on unless switched off.
+        assert!(old.self_metrics.is_none_or(|s| s.enabled));
+        let new: Config = toml::from_str(&format!(
+            "{base}probes_file = \"/p.toml\"\n[self_metrics]\nenabled = false\n"
+        ))
+        .unwrap();
+        assert_eq!(new.probes_file.as_deref(), Some("/p.toml"));
+        assert!(!new.self_metrics.is_none_or(|s| s.enabled));
     }
 }

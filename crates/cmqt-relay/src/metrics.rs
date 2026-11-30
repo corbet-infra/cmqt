@@ -31,6 +31,12 @@ impl Counters {
             .find(|c| c.0 == name)
             .map_or(0, |c| c.2.load(Ordering::Relaxed))
     }
+    /// Every counter with its current value, in table order.
+    pub fn each(&self, mut f: impl FnMut(&'static str, u64)) {
+        for (n, _, v) in &self.0 {
+            f(n, v.load(Ordering::Relaxed));
+        }
+    }
     pub fn render(&self) -> String {
         let mut o = String::new();
         for (n, h, v) in &self.0 {

@@ -560,10 +560,17 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
                     cpu_t,
                 );
                 crate::govern::DELAY_MS.store(d, std::sync::atomic::Ordering::Relaxed);
+                crate::govern::CPU_SHARE_MILLI.store(
+                    (share * 1000.0).round() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                crate::govern::RSS_BYTES.store(rss as u64, std::sync::atomic::Ordering::Relaxed);
                 let mut ch = String::new();
                 if let Some((c, _)) = CACHE.get() {
                     let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
                     g.cap = crate::govern::cache_cap(rss, g.bytes(), ram_t, floor, ceil);
+                    crate::govern::CACHE_BYTES
+                        .store(g.bytes() as u64, std::sync::atomic::Ordering::Relaxed);
                     ch = format!(
                         " | cache {} B (cap {}), {} topics, oldest {:?} ms, evicted {}",
                         g.bytes(),
@@ -606,6 +613,19 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
         out: log_out,
     }));
     let tokens = Arc::new(tokens);
+    // The relay's own metrics (probe results, its counters) take the road of a device's metrics
+    // after conversion, from threads of their own.
+    let own = Emitter {
+        state: state.clone(),
+        c: counters.clone(),
+    };
+    if let Some(path) = cfg.probes_file.clone() {
+        let own = own.clone();
+        crate::probe::spawn(path, Arc::new(move |l| own.emit(l)), counters.clone())?;
+    }
+    if cfg.self_metrics.is_none_or(|s| s.enabled) {
+        crate::selfmetrics::spawn(Arc::new(move |l| own.emit(l)), counters.clone())?;
+    }
     let mut hs = Vec::new();
     for _ in 0..3 {
         let (server, state, logs, tokens, c, focus) = (
@@ -1082,9 +1102,37 @@ fn messages(
     )
 }
 
+/// Hands the relay's own metric lines to the metrics lane.
+#[derive(Clone)]
+struct Emitter {
+    state: Arc<Mutex<State>>,
+    c: Arc<Counters>,
+}
+
+impl Emitter {
+    /// Pack, seal and hand over like a device's converted request. Nothing is kept on failure:
+    /// the next round brings new values.
+    fn emit(&self, lines: &[String]) {
+        let (packed, oversize) = crate::influx::pack_zstd(lines, wire::MAX_PAYLOAD);
+        self.c.add("cmqt_flush_oversize_lines_total", oversize);
+        if hand_over(&packed, &self.state, &self.c) != 200 {
+            self.c.add("cmqt_flush_internal_send_errors_total", 1);
+        }
+    }
+}
+
+/// A device's request: hand its datagrams over and count it.
+fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
+    let status = hand_over(dg, state, c);
+    if status == 200 {
+        c.add("cmqt_flush_messages_total", 1);
+    }
+    status
+}
+
 /// Seal and hand over, in order: sealing and publishing share one lock so the queue keeps the
 /// sequence order.
-fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
+fn hand_over(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
     let mut st = state.lock().unwrap_or_else(|p| p.into_inner());
     let State { sealer, sink } = &mut *st;
     for p in dg {
@@ -1119,7 +1167,6 @@ fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
             }
         }
     }
-    c.add("cmqt_flush_messages_total", 1);
     200
 }
 

@@ -34,3 +34,6 @@ zstd = "0.14.4"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }

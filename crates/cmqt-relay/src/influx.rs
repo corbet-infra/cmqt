@@ -71,7 +71,7 @@ fn text(v: &AnyValue) -> Option<String> {
     }
 }
 
-type Tags = BTreeMap<String, String>;
+pub(crate) type Tags = BTreeMap<String, String>;
 
 fn add_attrs(tags: &mut Tags, attrs: &[KeyValue]) {
     for kv in attrs {
@@ -81,7 +81,7 @@ fn add_attrs(tags: &mut Tags, attrs: &[KeyValue]) {
     }
 }
 
-fn line(
+pub(crate) fn line(
     out: &mut Vec<String>,
     name: &str,
     tags: &Tags,
