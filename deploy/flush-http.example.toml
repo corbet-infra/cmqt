@@ -5,3 +5,8 @@ key_file = "/home/user/relay/box.key"       # mode 0600
 target = "[2001:db8::1]:9514"               # the box
 rate_pps = 200
 burst = 20
+# Logs (POST .../v1/logs) are sent within rate_pps, only with what metrics leave unused, and at most:
+# log_rate_pps = 100
+# With amqp_url the sealed log datagrams wait in a queue of their own:
+# log_queue = "relay_log_datagrams"
+# log_queue_max_bytes = 67108864              # past it the oldest log datagrams are dropped

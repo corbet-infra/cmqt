@@ -1,4 +1,4 @@
-//! `cmqt flush` / `cmqt unseal`: one-way sealed-UDP relay of OTLP metrics.
+//! `cmqt flush` / `cmqt unseal`: one-way sealed-UDP relay of OTLP metrics and logs.
 
 mod cache;
 mod flush;
@@ -6,9 +6,12 @@ mod govern;
 mod http;
 mod influx;
 mod keep;
+mod logs;
 mod maintpub;
 mod metrics;
 mod otlp;
+mod otlp_logs;
+mod pace;
 mod reassemble;
 mod unseal;
 mod watch;

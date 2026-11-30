@@ -5,17 +5,22 @@
 //! With `amqp_url` the sealed datagrams are published into a durable queue (publisher confirms,
 //! persistent), and a drain task paces them out to the box, so the queue's memory is RabbitMQ's
 //! and the AMQP hop only ever carries ciphertext. Without it they are sent directly.
+//!
+//! Logs (`POST .../v1/logs`) take the same road as their own lane: converted to JSON lines,
+//! compressed per batch, cut into fragments and sealed with a sealer of their own, into their own
+//! queue. The drains share one `Pacer`, which gives logs only the rate metrics leave unused.
 
 use crate::flush::{COUNTERS, Config, prepare_zstd};
 use crate::metrics::{self, Counters};
-use crate::wire::{self, Bucket, Sealer};
+use crate::pace::Pacer;
+use crate::wire::{self, Sealer};
 use futures_lite::StreamExt;
 use lapin::{
     BasicProperties, Channel, Connection, ConnectionProperties, options::*, types::FieldTable,
 };
 use std::io::Read;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::{Handle, Runtime};
 
 /// Largest body after decompression (an OTLP batch is far below this).
@@ -23,6 +28,30 @@ const MAX_BODY: u64 = 8 * 1024 * 1024;
 static CACHE: std::sync::OnceLock<(std::sync::Mutex<crate::cache::Cache>, String)> =
     std::sync::OnceLock::new();
 const DEFAULT_QUEUE: &str = "relay_datagrams";
+const DEFAULT_LOG_QUEUE: &str = "relay_log_datagrams";
+/// Without a queue a log request waits for unused rate itself; longer than this and it gets a 503.
+const LOG_DIRECT_MAX_WAIT: Duration = Duration::from_secs(20);
+/// Log requests handled at once (one sending, one reading or waiting for it); a further one gets
+/// a 503. There are three request threads, so one always stays free for metrics.
+const LOG_REQUESTS_MAX: usize = 2;
+static LOG_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the `LOG_REQUESTS_MAX` places, held while a log request is handled.
+struct LogSlot;
+
+impl LogSlot {
+    fn take() -> Option<LogSlot> {
+        use std::sync::atomic::Ordering;
+        let slot = LogSlot;
+        (LOG_REQUESTS.fetch_add(1, Ordering::Relaxed) < LOG_REQUESTS_MAX).then_some(slot)
+    }
+}
+
+impl Drop for LogSlot {
+    fn drop(&mut self) {
+        LOG_REQUESTS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// Token file: one `name:token` or bare `token` per line; `#` comments.
 pub fn load_tokens(path: &str) -> Result<Vec<(String, String)>, String> {
@@ -78,10 +107,12 @@ pub fn sd_device_path(url: &str) -> Option<&str> {
 }
 
 /// Where sealed datagrams go.
+// One value per process: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
 enum Sink {
     Direct {
         sock: std::net::UdpSocket,
-        bucket: Bucket,
+        pacer: Arc<Mutex<Pacer>>,
     },
     Queue(Publisher),
 }
@@ -90,6 +121,7 @@ struct Publisher {
     handle: Handle,
     url: String,
     queue: String,
+    max_bytes: i64,
     chan: Option<Channel>,
 }
 
@@ -100,7 +132,7 @@ impl Publisher {
                 .await
                 .map_err(|e| e.to_string())?;
             let ch = conn.create_channel().await.map_err(|e| e.to_string())?;
-            let ch = declare(&conn, &ch, &self.queue).await?;
+            let ch = declare(&conn, &ch, &self.queue, self.max_bytes).await?;
             ch.confirm_select(ConfirmSelectOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
@@ -142,11 +174,11 @@ impl Publisher {
 /// plan's disk; past 64 MiB the oldest are dropped (a gap the box counts) instead of filling it.
 const QUEUE_MAX_BYTES: i64 = 64 << 20;
 
-fn queue_args() -> FieldTable {
+fn queue_args(max_bytes: i64) -> FieldTable {
     let mut t = FieldTable::default();
     t.insert(
         "x-max-length-bytes".into(),
-        lapin::types::AMQPValue::LongLongInt(QUEUE_MAX_BYTES),
+        lapin::types::AMQPValue::LongLongInt(max_bytes),
     );
     t.insert(
         "x-overflow".into(),
@@ -159,12 +191,20 @@ fn queue_args() -> FieldTable {
 /// plugin is not reachable). Arguments of an existing queue cannot change, so a mismatch
 /// (PRECONDITION_FAILED, which closes the channel) deletes the queue once and declares it anew.
 /// Returns the channel to use afterwards (a new one after a recreate).
-async fn declare(conn: &Connection, ch: &Channel, queue: &str) -> Result<Channel, String> {
+async fn declare(
+    conn: &Connection,
+    ch: &Channel,
+    queue: &str,
+    max_bytes: i64,
+) -> Result<Channel, String> {
     let opts = QueueDeclareOptions {
         durable: true,
         ..Default::default()
     };
-    match ch.queue_declare(queue.into(), opts, queue_args()).await {
+    match ch
+        .queue_declare(queue.into(), opts, queue_args(max_bytes))
+        .await
+    {
         Ok(_) => Ok(ch.clone()),
         Err(e) if e.to_string().contains("PRECONDITION") || e.to_string().contains("406") => {
             eprintln!(
@@ -174,7 +214,7 @@ async fn declare(conn: &Connection, ch: &Channel, queue: &str) -> Result<Channel
             ch2.queue_delete(queue.into(), QueueDeleteOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            ch2.queue_declare(queue.into(), opts, queue_args())
+            ch2.queue_declare(queue.into(), opts, queue_args(max_bytes))
                 .await
                 .map_err(|e| e.to_string())?;
             Ok(ch2)
@@ -183,17 +223,48 @@ async fn declare(conn: &Connection, ch: &Channel, queue: &str) -> Result<Channel
     }
 }
 
-/// Drain the datagram queue: pace, send the already sealed bytes, acknowledge.
-async fn drain(
+/// One drain: the metrics queue, or (`logs`) the log queue.
+struct Drain {
     url: String,
     queue: String,
+    max_bytes: i64,
     target: String,
-    rate: f64,
-    burst: f64,
     prefetch: u16,
+    pacer: Arc<Mutex<Pacer>>,
+    logs: bool,
     c: Arc<Counters>,
-) {
-    let mut bucket = Bucket::new(rate, burst);
+}
+
+/// Drain a datagram queue: pace, send the already sealed bytes, acknowledge. Each lane runs its
+/// own drain on its own connection; they meet only in the pacer, where metrics go first.
+async fn drain(a: Drain) {
+    let Drain {
+        url,
+        queue,
+        max_bytes,
+        target,
+        prefetch,
+        pacer,
+        logs,
+        c,
+    } = a;
+    let (tag, datagrams, bytes, send_errors, amqp_errors) = if logs {
+        (
+            "cmqt-log-drain",
+            "cmqt_flush_log_datagrams_total",
+            "cmqt_flush_log_bytes_total",
+            "cmqt_flush_log_send_errors_total",
+            "cmqt_flush_log_amqp_errors_total",
+        )
+    } else {
+        (
+            "cmqt-drain",
+            "cmqt_flush_datagrams_total",
+            "cmqt_flush_bytes_total",
+            "cmqt_flush_send_errors_total",
+            "cmqt_flush_amqp_errors_total",
+        )
+    };
     let sock = match tokio::net::UdpSocket::bind(if target.starts_with('[') {
         "[::]:0"
     } else {
@@ -213,14 +284,14 @@ async fn drain(
                 .await
                 .map_err(|e| e.to_string())?;
             let ch = conn.create_channel().await.map_err(|e| e.to_string())?;
-            let ch = declare(&conn, &ch, &queue).await?;
+            let ch = declare(&conn, &ch, &queue, max_bytes).await?;
             ch.basic_qos(prefetch, BasicQosOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
             let mut consumer = ch
                 .basic_consume(
                     queue.as_str().into(),
-                    "cmqt-drain".into(),
+                    tag.into(),
                     BasicConsumeOptions::default(),
                     FieldTable::default(),
                 )
@@ -229,28 +300,39 @@ async fn drain(
             eprintln!("cmqt flush: draining {queue}");
             while let Some(d) = consumer.next().await {
                 let d = d.map_err(|e| e.to_string())?;
-                let wait = bucket.take();
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+                if logs {
+                    // Only with rate the metrics lane left unused; ask again after every wait.
+                    loop {
+                        let wait = lock(&pacer).log(Instant::now());
+                        if wait.is_zero() {
+                            break;
+                        }
+                        tokio::time::sleep(wait).await;
+                    }
+                } else {
+                    let wait = lock(&pacer).metrics(Instant::now());
+                    if !wait.is_zero() {
+                        tokio::time::sleep(wait).await;
+                    }
                 }
                 match sock.send(&d.data).await {
                     Ok(_) => {
-                        c.add("cmqt_flush_datagrams_total", 1);
-                        c.add("cmqt_flush_bytes_total", d.data.len() as u64);
+                        c.add(datagrams, 1);
+                        c.add(bytes, d.data.len() as u64);
                         d.ack(BasicAckOptions::default())
                             .await
                             .map_err(|e| e.to_string())?;
                     }
                     // ICMP port unreachable from a stopped receiver: lost like any datagram in an outage (counted).
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                        c.add("cmqt_flush_send_errors_total", 1);
+                        c.add(send_errors, 1);
                         d.ack(BasicAckOptions::default())
                             .await
                             .map_err(|e| e.to_string())?;
                     }
                     Err(e) => {
                         eprintln!("cmqt flush: send: {e}");
-                        c.add("cmqt_flush_send_errors_total", 1);
+                        c.add(send_errors, 1);
                         d.nack(BasicNackOptions {
                             requeue: true,
                             ..Default::default()
@@ -264,18 +346,47 @@ async fn drain(
             Err("consumer stream ended".into())
         }
         .await;
-        c.add("cmqt_flush_amqp_errors_total", 1);
+        c.add(amqp_errors, 1);
         eprintln!(
-            "cmqt flush: drain ended: {}; reconnecting in 5 s",
+            "cmqt flush: drain of {queue} ended: {}; reconnecting in 5 s",
             r.err().unwrap_or_default()
         );
         tokio::time::sleep(Duration::from_secs(5)).await;
     }
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 struct State {
     sealer: Sealer,
     sink: Sink,
+}
+
+/// The log lane. It has its own lock, so a long log request never holds up a metrics request.
+struct LogState {
+    /// Not the metrics sealer: log datagrams wait in their own queue while metrics overtake them,
+    /// so in one sequence space they would fall out of the receiver's replay window.
+    sealer: Sealer,
+    /// Counter of batches of this process, from a random start.
+    batch_id: u32,
+    out: LogOut,
+}
+
+// One value per process: the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
+enum LogOut {
+    Direct {
+        sock: std::net::UdpSocket,
+        pacer: Arc<Mutex<Pacer>>,
+    },
+    Queue {
+        publisher: Publisher,
+        /// The log drain, started with the first log request (a relay that gets no logs opens no
+        /// connection and declares no queue for them).
+        drain: Option<Drain>,
+    },
 }
 
 pub fn run(mut cfg: Config) -> Result<(), String> {
@@ -286,44 +397,94 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
         metrics::serve(m, counters.clone())?;
     }
     let sealer = Sealer::new(wire::load_key(&cfg.key_file)?);
-    let rt: Runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(1)
-        .enable_all()
-        .build()
-        .map_err(|e| e.to_string())?;
-    let sink = if let Some(url) = cfg.amqp_url.take() {
-        let queue = cfg
-            .datagram_queue
-            .clone()
-            .unwrap_or_else(|| DEFAULT_QUEUE.into());
-        rt.spawn(drain(
-            url.clone(),
-            queue.clone(),
-            cfg.target.clone(),
-            cfg.rate_pps,
-            cfg.burst,
-            cfg.prefetch,
-            counters.clone(),
-        ));
-        Sink::Queue(Publisher {
-            handle: rt.handle().clone(),
-            url,
-            queue,
-            chan: None,
-        })
-    } else {
-        let sock = std::net::UdpSocket::bind(if cfg.target.starts_with('[') {
+    let log_sealer = sealer.sibling();
+    let pacer = Arc::new(Mutex::new(Pacer::new(
+        cfg.rate_pps,
+        cfg.burst,
+        cfg.log_rate_pps,
+    )));
+    let udp = |target: &str| -> Result<std::net::UdpSocket, String> {
+        let sock = std::net::UdpSocket::bind(if target.starts_with('[') {
             "[::]:0"
         } else {
             "0.0.0.0:0"
         })
         .map_err(|e| e.to_string())?;
-        sock.connect(&cfg.target)
-            .map_err(|e| format!("target {}: {e}", cfg.target))?;
-        Sink::Direct {
-            sock,
-            bucket: Bucket::new(cfg.rate_pps, cfg.burst),
+        sock.connect(target)
+            .map_err(|e| format!("target {target}: {e}"))?;
+        Ok(sock)
+    };
+    let rt: Runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (sink, log_out) = if let Some(url) = cfg.amqp_url.take() {
+        let queue = cfg
+            .datagram_queue
+            .clone()
+            .unwrap_or_else(|| DEFAULT_QUEUE.into());
+        let log_queue = cfg
+            .log_queue
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LOG_QUEUE.into());
+        if log_queue == queue {
+            return Err(format!(
+                "log_queue {log_queue}: must differ from the metrics datagram queue"
+            ));
         }
+        let log_max = i64::try_from(cfg.log_queue_max_bytes)
+            .map_err(|_| "log_queue_max_bytes: too large".to_string())?;
+        rt.spawn(drain(Drain {
+            url: url.clone(),
+            queue: queue.clone(),
+            max_bytes: QUEUE_MAX_BYTES,
+            target: cfg.target.clone(),
+            prefetch: cfg.prefetch,
+            pacer: pacer.clone(),
+            logs: false,
+            c: counters.clone(),
+        }));
+        let log_drain = Drain {
+            url: url.clone(),
+            queue: log_queue.clone(),
+            max_bytes: log_max,
+            target: cfg.target.clone(),
+            prefetch: cfg.prefetch,
+            pacer: pacer.clone(),
+            logs: true,
+            c: counters.clone(),
+        };
+        (
+            Sink::Queue(Publisher {
+                handle: rt.handle().clone(),
+                url: url.clone(),
+                queue,
+                max_bytes: QUEUE_MAX_BYTES,
+                chan: None,
+            }),
+            LogOut::Queue {
+                publisher: Publisher {
+                    handle: rt.handle().clone(),
+                    url,
+                    queue: log_queue,
+                    max_bytes: log_max,
+                    chan: None,
+                },
+                drain: Some(log_drain),
+            },
+        )
+    } else {
+        (
+            Sink::Direct {
+                sock: udp(&cfg.target)?,
+                pacer: pacer.clone(),
+            },
+            LogOut::Direct {
+                sock: udp(&cfg.target)?,
+                pacer: pacer.clone(),
+            },
+        )
     };
     wire::set_format(cfg.datagram_format)?;
     if let Some(m) = &cfg.maintenance_file {
@@ -421,19 +582,25 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
     eprintln!("cmqt flush: OTLP/HTTP on {listen}");
     let server = Arc::new(server);
     let state = Arc::new(Mutex::new(State { sealer, sink }));
+    let logs = Arc::new(Mutex::new(LogState {
+        sealer: log_sealer,
+        batch_id: rand::random::<u32>(),
+        out: log_out,
+    }));
     let tokens = Arc::new(tokens);
     let mut hs = Vec::new();
     for _ in 0..3 {
-        let (server, state, tokens, c, focus) = (
+        let (server, state, logs, tokens, c, focus) = (
             server.clone(),
             state.clone(),
+            logs.clone(),
             tokens.clone(),
             counters.clone(),
             focus.clone(),
         );
         hs.push(std::thread::spawn(move || {
             for rq in server.incoming_requests() {
-                handle(rq, &tokens, &state, &c, &focus);
+                handle(rq, &tokens, &state, &logs, &c, &focus);
             }
         }));
     }
@@ -447,6 +614,7 @@ fn handle(
     mut rq: tiny_http::Request,
     tokens: &[(String, String)],
     state: &Mutex<State>,
+    logs: &Mutex<LogState>,
     c: &Counters,
     focus: &crate::watch::SharedFocus,
 ) {
@@ -463,6 +631,11 @@ fn handle(
         .split('?')
         .next()
         .is_some_and(|p| p.ends_with("/v1/metrics"));
+    let logs_ok = rq
+        .url()
+        .split('?')
+        .next()
+        .is_some_and(|p| p.ends_with("/v1/logs"));
     if let Some(p) = rq
         .url()
         .split('?')
@@ -542,9 +715,19 @@ fn handle(
     let status = if who.is_none() {
         c.add("cmqt_flush_http_unauthorized_total", 1);
         401
-    } else if *rq.method() != tiny_http::Method::Post || !path_ok {
+    } else if *rq.method() != tiny_http::Method::Post || !(path_ok || logs_ok) {
         404
     } else {
+        let _slot = if logs_ok {
+            let Some(slot) = LogSlot::take() else {
+                c.add("cmqt_flush_log_busy_total", 1);
+                let _ = rq.respond(tiny_http::Response::empty(503));
+                return;
+            };
+            Some(slot)
+        } else {
+            None
+        };
         let pace = crate::govern::delay();
         if !pace.is_zero() {
             std::thread::sleep(pace);
@@ -561,6 +744,21 @@ fn handle(
             400
         } else {
             c.add("cmqt_flush_http_bytes_in_total", body.len() as u64);
+            if logs_ok {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let status = match crate::logs::prepare(&body, now, c) {
+                    Err(e) => {
+                        eprintln!("cmqt flush: http: dropping log request: {e}");
+                        c.add("cmqt_flush_log_bad_requests_total", 1);
+                        400
+                    }
+                    Ok(frames) => send_logs(&frames, logs, c),
+                };
+                let _ = rq.respond(tiny_http::Response::empty(status));
+                return;
+            }
             match prepare_zstd(&body, c) {
                 Err(e) => {
                     eprintln!("cmqt flush: http: dropping request: {e}");
@@ -881,8 +1079,8 @@ fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
                     return 503;
                 }
             }
-            Sink::Direct { sock, bucket } => {
-                let wait = bucket.take();
+            Sink::Direct { sock, pacer } => {
+                let wait = lock(pacer).metrics(Instant::now());
                 if !wait.is_zero() {
                     std::thread::sleep(wait);
                 }
@@ -907,9 +1105,90 @@ fn send(dg: &[Vec<u8>], state: &Mutex<State>, c: &Counters) -> u16 {
     200
 }
 
+/// Cut every batch frame into fragments, seal them and hand them over in order: into the log
+/// queue, or (without a queue) to the socket as unused rate allows. A request that fails part way
+/// gets a 503 and is sent again whole by its sender; the receiver drops the half batch.
+fn send_logs(frames: &[Vec<u8>], logs: &Mutex<LogState>, c: &Counters) -> u16 {
+    let mut st = lock(logs);
+    let LogState {
+        sealer,
+        batch_id,
+        out,
+    } = &mut *st;
+    if let LogOut::Queue {
+        publisher,
+        drain: d,
+    } = out
+        && let Some(d) = d.take()
+    {
+        publisher.handle.spawn(drain(d));
+    }
+    let start = Instant::now();
+    for frame in frames {
+        // A 64 KiB batch always fits `MAX_FRAGMENTS`.
+        let Some((count, pieces)) = wire::fragments(frame) else {
+            continue;
+        };
+        let id = *batch_id;
+        *batch_id = id.wrapping_add(1);
+        for (i, data) in pieces {
+            match out {
+                LogOut::Queue { publisher, .. } => {
+                    let sealed = sealer.seal_fragment(id, i, count, data);
+                    if let Err(e) = publisher.publish(&sealed) {
+                        eprintln!("cmqt flush: log queue: {e}");
+                        c.add("cmqt_flush_log_queue_errors_total", 1);
+                        return 503;
+                    }
+                }
+                LogOut::Direct { sock, pacer } => {
+                    loop {
+                        let wait = lock(pacer).log(Instant::now());
+                        if wait.is_zero() {
+                            break;
+                        }
+                        if start.elapsed() + wait > LOG_DIRECT_MAX_WAIT {
+                            c.add("cmqt_flush_log_busy_total", 1);
+                            return 503;
+                        }
+                        std::thread::sleep(wait);
+                    }
+                    let sealed = sealer.seal_fragment(id, i, count, data);
+                    match sock.send(&sealed) {
+                        Ok(_) => {
+                            c.add("cmqt_flush_log_datagrams_total", 1);
+                            c.add("cmqt_flush_log_bytes_total", sealed.len() as u64);
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            c.add("cmqt_flush_log_send_errors_total", 1)
+                        }
+                        Err(e) => {
+                            eprintln!("cmqt flush: log send: {e}");
+                            c.add("cmqt_flush_log_send_errors_total", 1);
+                            return 503;
+                        }
+                    }
+                }
+            }
+            c.add("cmqt_flush_log_fragments_total", 1);
+        }
+    }
+    c.add("cmqt_flush_log_requests_total", 1);
+    200
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn at_most_two_log_requests_hold_a_slot() {
+        let (a, b) = (LogSlot::take(), LogSlot::take());
+        assert!(a.is_some() && b.is_some());
+        assert!(LogSlot::take().is_none());
+        drop(a);
+        assert!(LogSlot::take().is_some());
+    }
+
     #[test]
     fn bearer() {
         let t = vec![("srv".to_string(), "abcdefghijklmnop".to_string())];

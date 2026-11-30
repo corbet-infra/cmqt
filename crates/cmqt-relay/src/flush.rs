@@ -83,6 +83,24 @@ pub struct Config {
     #[serde(default = "default_prefetch")]
     pub prefetch: u16,
     pub metrics_listen: Option<String>,
+    /// HTTP mode with `amqp_url`: durable queue of the sealed LOG datagrams (fragments of log
+    /// batches, `POST .../v1/logs`), apart from `datagram_queue` and drained only with the rate
+    /// metrics leave unused. Declared by this tool on the first log request. Default
+    /// `relay_log_datagrams`.
+    pub log_queue: Option<String>,
+    /// Cap of `log_queue` in bytes; past it the oldest log datagrams are dropped.
+    #[serde(default = "default_log_queue_max_bytes")]
+    pub log_queue_max_bytes: u64,
+    /// Most log datagrams per second. They are sent within `rate_pps`, never on top of it, and
+    /// only with what metrics do not use.
+    #[serde(default = "default_log_rate")]
+    pub log_rate_pps: f64,
+}
+fn default_log_queue_max_bytes() -> u64 {
+    64 << 20
+}
+fn default_log_rate() -> f64 {
+    100.0
 }
 fn default_rate() -> f64 {
     200.0
@@ -144,6 +162,58 @@ pub const COUNTERS: &[(&str, &str)] = &[
     (
         "cmqt_flush_http_bytes_in_total",
         "OTLP/HTTP request body bytes after decompression.",
+    ),
+    (
+        "cmqt_flush_log_requests_total",
+        "OTLP log requests converted and handed over completely.",
+    ),
+    (
+        "cmqt_flush_log_bad_requests_total",
+        "Log requests that were not valid OTLP logs (answered 400).",
+    ),
+    (
+        "cmqt_flush_log_busy_total",
+        "Log requests answered 503: two others were in flight, or (without a queue) no unused rate within 20 s.",
+    ),
+    (
+        "cmqt_flush_log_records_total",
+        "Log records converted to a JSON line.",
+    ),
+    (
+        "cmqt_flush_log_truncated_records_total",
+        "Log records whose message was cut to fit 16 KiB.",
+    ),
+    (
+        "cmqt_flush_log_oversize_records_total",
+        "Log records dropped: above 16 KiB even without their message.",
+    ),
+    (
+        "cmqt_flush_log_batches_total",
+        "Log batches compressed (at most 64 KiB of lines each).",
+    ),
+    (
+        "cmqt_flush_log_fragments_total",
+        "Log fragments sealed and handed to the log queue or the socket.",
+    ),
+    (
+        "cmqt_flush_log_datagrams_total",
+        "Sealed log datagrams sent.",
+    ),
+    (
+        "cmqt_flush_log_bytes_total",
+        "Bytes of sealed log datagrams sent.",
+    ),
+    (
+        "cmqt_flush_log_send_errors_total",
+        "UDP send failures of log datagrams.",
+    ),
+    (
+        "cmqt_flush_log_queue_errors_total",
+        "Publishes into the log queue that failed (the request got a 503).",
+    ),
+    (
+        "cmqt_flush_log_amqp_errors_total",
+        "AMQP session failures of the log drain (reconnect after a pause).",
     ),
 ];
 
@@ -344,4 +414,26 @@ pub fn prepare(body: &[u8], c: &Counters) -> Result<Vec<Vec<u8>>, String> {
     );
     c.add("cmqt_flush_oversize_lines_total", oversize);
     Ok(packed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_config_without_the_log_keys_still_loads_with_their_defaults() {
+        let old: Config = toml::from_str(
+            "key_file = \"/k\"\ntarget = \"[::1]:9514\"\ntokens_file = \"/t\"\nrate_pps = 150.0\n",
+        )
+        .unwrap();
+        assert!(old.log_queue.is_none());
+        assert_eq!(old.log_queue_max_bytes, 64 << 20);
+        assert_eq!((old.rate_pps, old.log_rate_pps), (150.0, 100.0));
+        let new: Config = toml::from_str(
+            "key_file = \"/k\"\ntarget = \"[::1]:9514\"\nlog_queue = \"q\"\nlog_queue_max_bytes = 1048576\nlog_rate_pps = 20.0\n",
+        )
+        .unwrap();
+        assert_eq!(new.log_queue.as_deref(), Some("q"));
+        assert_eq!((new.log_queue_max_bytes, new.log_rate_pps), (1 << 20, 20.0));
+    }
 }
