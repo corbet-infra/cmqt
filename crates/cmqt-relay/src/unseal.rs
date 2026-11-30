@@ -129,6 +129,29 @@ pub const COUNTERS: &[(&str, &str)] = &[
     ),
 ];
 
+/// What the log forwarder names its body. VictoriaLogs 1.52.0 answers 200 to a jsonline POST
+/// declared as a form and ingests nothing.
+const LOG_CONTENT_TYPE: &str = "application/stream+json";
+
+/// What differs between the two forwarders: the counters of the payloads sent or given up, and
+/// the Content-Type header (`None`: no such header, as the metrics forwarder always sent).
+#[derive(Clone, Copy)]
+struct Sink {
+    forwarded: &'static str,
+    errors: &'static str,
+    content_type: Option<&'static str>,
+}
+const METRICS_SINK: Sink = Sink {
+    forwarded: "cmqt_unseal_forwarded_total",
+    errors: "cmqt_unseal_forward_errors_total",
+    content_type: None,
+};
+const LOG_SINK: Sink = Sink {
+    forwarded: "cmqt_unseal_log_forwarded_total",
+    errors: "cmqt_unseal_log_forward_errors_total",
+    content_type: Some(LOG_CONTENT_TYPE),
+};
+
 /// Completed log batches waiting for the log forwarder (a batch is at most 64 KiB of lines).
 const LOG_CHANNEL: usize = 64;
 
@@ -178,17 +201,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
         cfg.batch_bytes,
         Duration::from_millis(cfg.batch_ms),
     );
-    std::thread::spawn(move || {
-        forwarder(
-            rx,
-            url,
-            max,
-            wait,
-            c,
-            "cmqt_unseal_forwarded_total",
-            "cmqt_unseal_forward_errors_total",
-        )
-    });
+    std::thread::spawn(move || forwarder(rx, url, max, wait, c, METRICS_SINK));
     let mut logs = Logs::default();
     if let Some(url) = cfg.log_forward_url.clone() {
         let (ltx, lrx) = sync_channel::<Vec<u8>>(LOG_CHANNEL);
@@ -197,17 +210,7 @@ pub fn run(cfg: Config) -> Result<(), String> {
             cfg.batch_bytes,
             Duration::from_millis(cfg.batch_ms),
         );
-        std::thread::spawn(move || {
-            forwarder(
-                lrx,
-                url,
-                max,
-                wait,
-                c,
-                "cmqt_unseal_log_forwarded_total",
-                "cmqt_unseal_log_forward_errors_total",
-            )
-        });
+        std::thread::spawn(move || forwarder(lrx, url, max, wait, c, LOG_SINK));
         logs.tx = Some(ltx);
     }
 
@@ -321,15 +324,14 @@ pub fn accept(
 }
 
 /// Collect payloads into one HTTP body and POST it to `url` (VictoriaMetrics, or VictoriaLogs for
-/// the log forwarder); `forwarded` and `errors` name the counters of the payloads sent or given up.
+/// the log forwarder).
 fn forwarder(
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
     url: String,
     max: usize,
     wait: Duration,
     c: std::sync::Arc<Counters>,
-    forwarded: &'static str,
-    errors: &'static str,
+    sink: Sink,
 ) {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
@@ -359,12 +361,21 @@ fn forwarder(
                 if i == 1 {
                     std::thread::sleep(Duration::from_millis(200));
                 }
-                agent.post(&url).send(&body[..]).is_ok()
+                post(&agent, &url, &body, sink.content_type)
             });
-            c.add(if ok { forwarded } else { errors }, parts);
+            c.add(if ok { sink.forwarded } else { sink.errors }, parts);
             body.clear();
             parts = 0;
         }
+    }
+}
+
+/// One POST of `body`; `true` on a 2xx answer. Without `content_type` the request is the metrics
+/// forwarder's as it always was (the HTTP client's default headers).
+fn post(agent: &ureq::Agent, url: &str, body: &[u8], content_type: Option<&str>) -> bool {
+    match content_type {
+        None => agent.post(url).send(body).is_ok(),
+        Some(t) => agent.post(url).header("Content-Type", t).send(body).is_ok(),
     }
 }
 
@@ -684,5 +695,57 @@ mod tests {
             new.log_forward_url.as_deref(),
             Some("http://127.0.0.1:9428/insert/jsonline")
         );
+    }
+
+    /// What `post` puts on the wire: the request as a one-shot local server reads it, lower case.
+    fn posted(content_type: Option<&str>, status: &str) -> (bool, String) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/insert/jsonline?x=1", l.local_addr().unwrap());
+        let status = status.to_string();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !got.ends_with(b"{\"_msg\":\"a\"}\n") {
+                let n = s.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let _ = s.write_all(
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            String::from_utf8_lossy(&got).to_lowercase()
+        });
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(5)))
+            .build()
+            .into();
+        let ok = post(&agent, &url, b"{\"_msg\":\"a\"}\n", content_type);
+        (ok, server.join().unwrap())
+    }
+
+    #[test]
+    fn the_log_forwarder_names_its_body_and_the_metrics_one_sends_what_it_did() {
+        let (ok, head) = posted(Some(LOG_CONTENT_TYPE), "204 No Content");
+        assert!(ok);
+        assert!(
+            head.starts_with("post /insert/jsonline?x=1 http/1.1\r\n"),
+            "{head}"
+        );
+        assert_eq!(head.matches("content-type:").count(), 1, "{head}");
+        assert!(
+            head.contains("\r\ncontent-type: application/stream+json\r\n"),
+            "{head}"
+        );
+        // The metrics forwarder passes no type, and the client adds none: its request stays as it was.
+        let (ok, head) = posted(None, "200 OK");
+        assert!(ok);
+        assert!(!head.contains("content-type"), "{head}");
+        // Anything but 2xx is a failure.
+        assert!(!posted(Some(LOG_CONTENT_TYPE), "500 Internal Server Error").0);
     }
 }
