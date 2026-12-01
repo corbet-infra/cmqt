@@ -59,6 +59,9 @@ public tree are removed before publishing.
 Binary `cmqt` (crate `cmqt-relay`) carries OTLP metrics one way from a
 durable RabbitMQ queue to VictoriaMetrics over sealed UDP/IPv6. Format:
 [docs/relay-datagram.md](docs/relay-datagram.md).
+`cmqt flush` also checks public names from outside ([docs/relay-probes.md](docs/relay-probes.md))
+and sends the alerts that need a person to phones by Web Push
+([docs/relay-webpush.md](docs/relay-webpush.md)).
 
 | Command | Runs on | Config |
 |---|---|---|
