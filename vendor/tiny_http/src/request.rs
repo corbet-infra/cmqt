@@ -273,7 +273,15 @@ where
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
-        tracked(Box::new(FusedReader::new(Decoder::new(source_data))), None) // PATCH (cmqt)
+        // PATCH (cmqt): tracked. A request with a Content-Length as well is ambiguous to
+        // anything in front of this server (which of the two ends the body?): it is read
+        // as chunked, as upstream does, but never counts as read to its end, so the
+        // connection ends after it.
+        let both = headers.iter().any(|h| h.field.equiv("Content-Length"));
+        tracked(
+            Box::new(FusedReader::new(Decoder::new(source_data))),
+            if both { Some(usize::MAX) } else { None },
+        )
     } else if headers.iter().any(|h| h.field.equiv("Content-Length")) {
         // PATCH (cmqt): a Content-Length that is not a number that fits, or more than one:
         // where the body ends is unknown. The request gets no body and counts as never read

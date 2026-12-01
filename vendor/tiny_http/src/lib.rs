@@ -163,8 +163,9 @@ impl From<Request> for Message {
 #[doc(hidden)]
 trait MustBeShareDummy: Sync + Send {}
 
-/// PATCH (cmqt): the read timeout and the write timeout of every accepted connection.
-const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// PATCH (cmqt): the write timeout of every accepted connection, and its read timeout inside a
+/// request (the wait for a next request has its own, see `client::IDLE_TIMEOUT`).
+pub(crate) const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[doc(hidden)]
 impl MustBeShareDummy for Server {}
 
@@ -301,6 +302,8 @@ impl Server {
                         if sock.set_timeouts(IO_TIMEOUT).is_err() {
                             continue;
                         }
+                        // PATCH (cmqt): a second handle, to change the read timeout later.
+                        let control = sock.try_clone().ok();
                         use util::RefinedTcpStream;
                         let (read_closable, write_closable) = match ssl {
                             None => RefinedTcpStream::new(sock),
@@ -319,7 +322,7 @@ impl Server {
                             Some(ref _ssl) => unreachable!(),
                         };
 
-                        Ok(ClientConnection::new(write_closable, read_closable))
+                        Ok(ClientConnection::new(write_closable, read_closable, control))
                     }
                     Err(e) => Err(e),
                 };
