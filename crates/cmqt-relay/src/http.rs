@@ -1851,6 +1851,171 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_connection_outlives_the_request_timeout() {
+        // Between two requests a connection may be silent for longer than the 10 s that a
+        // read inside a request may take: a proxy that reuses it does not meet a closing one.
+        let (addr, c) = intake();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(exchange(&mut s, &metrics_post()).contains(" 200"));
+        std::thread::sleep(Duration::from_secs(12));
+        assert!(exchange(&mut s, &metrics_post()).contains(" 200"));
+        assert_eq!(c.get("cmqt_flush_messages_total"), 2);
+    }
+
+    /// Slow (76 s): `cargo test -p cmqt-relay -- --ignored idle`.
+    #[test]
+    #[ignore]
+    fn an_idle_connection_is_closed_after_75_seconds() {
+        let (addr, _c) = intake();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(90))).unwrap();
+        assert!(exchange(&mut s, &metrics_post()).contains(" 200"));
+        let start = Instant::now();
+        let mut end = [0u8; 1];
+        assert_eq!(s.read(&mut end).unwrap_or(0), 0);
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(74) && waited < Duration::from_secs(80),
+            "{waited:?}"
+        );
+    }
+
+    /// Slow (31 s): `cargo test -p cmqt-relay -- --ignored trickled`.
+    #[test]
+    #[ignore]
+    fn a_trickled_request_head_is_cut_off_after_30_seconds() {
+        use std::io::Write;
+        let (addr, c) = intake();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        // One byte every two seconds: never silent for the read timeout, never complete.
+        let head = format!(
+            "GET /maintenance HTTP/1.1\r\nHost: x\r\nX-Slow: {}\r\n\r\n",
+            "a".repeat(100)
+        );
+        let start = Instant::now();
+        let mut answer = Vec::new();
+        'send: for b in head.as_bytes() {
+            if s.write_all(&[*b]).is_err() {
+                break;
+            }
+            for _ in 0..40 {
+                let mut buf = [0u8; 256];
+                match s.read(&mut buf) {
+                    Ok(0) => break 'send,
+                    Ok(n) => answer.extend_from_slice(&buf[..n]),
+                    Err(_) => {}
+                }
+            }
+        }
+        let waited = start.elapsed();
+        assert!(
+            waited >= Duration::from_secs(29) && waited < Duration::from_secs(36),
+            "{waited:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&answer).starts_with("HTTP/1.1 408"),
+            "{:?}",
+            String::from_utf8_lossy(&answer)
+        );
+        assert_eq!(c.get("cmqt_flush_messages_total"), 0);
+    }
+
+    #[test]
+    fn a_request_with_two_kinds_of_length_ends_the_connection() {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        let bearer = bearer_header();
+        // Transfer-Encoding and Content-Length together: read as chunked and answered, but
+        // whoever sits in front may have believed the other one, so nothing follows it.
+        let body = r#"{"resourceMetrics":[]}"#;
+        for length in [0, 5, 22, 4000] {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = head_of(
+                &mut s,
+                &format!(
+                    "POST /v1/metrics HTTP/1.1\r\nHost: x\r\n{bearer}Transfer-Encoding: chunked\r\nContent-Length: {length}\r\n\r\n16\r\n{body}\r\n0\r\n\r\n"
+                ),
+            );
+            assert!(head.starts_with("http/1.1 200"), "{length}: {head}");
+            assert!(
+                head.contains("\r\nconnection: close\r\n"),
+                "{length}: {head}"
+            );
+            assert_eq!(after(&mut s, &metrics_post()), "", "{length}");
+        }
+        // The four requests themselves, and none of those sent after them.
+        assert_eq!(c.get("cmqt_flush_messages_total"), 4);
+    }
+
+    #[test]
+    fn the_wait_before_closing_is_bounded_in_time() {
+        use std::io::Write;
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, _c) = intake();
+        let (mut s, got) = ask(
+            addr,
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n",
+        );
+        assert!(got.contains(" 401"), "{got}");
+        // The client keeps the connection busy with a byte a second: far from 64 KiB, never
+        // silent for the read timeout. The server ends it after 10 s all the same.
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        let start = Instant::now();
+        let closed = loop {
+            let _ = s.write_all(b"x");
+            let mut buf = [0u8; 16];
+            let mut gone = false;
+            for _ in 0..20 {
+                match s.read(&mut buf) {
+                    Ok(0) => gone = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => gone = true,
+                    _ => {}
+                }
+            }
+            if gone || start.elapsed() > Duration::from_secs(30) {
+                break start.elapsed();
+            }
+        };
+        assert!(
+            closed >= Duration::from_secs(9) && closed < Duration::from_secs(14),
+            "{closed:?}"
+        );
+    }
+
+    #[test]
+    fn a_last_request_with_an_unread_body_still_gets_its_answer_read() {
+        use std::io::Write;
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, _c) = intake();
+        // The client says this is its last request (or speaks HTTP/1.0), is refused, and goes
+        // on sending its body. The server takes what comes instead of resetting the
+        // connection, so the answer is not lost on the way.
+        for request in [
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 60000\r\n\r\n",
+            "POST /v1/metrics HTTP/1.0\r\nContent-Length: 60000\r\n\r\n",
+        ] {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            // The body goes out before the answer is looked at, in pieces, as a sender does.
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(5));
+                s.write_all(&[b'x'; 1000])
+                    .expect("the server must not reset while the body comes");
+            }
+            let _ = s.shutdown(std::net::Shutdown::Write);
+            let mut all = Vec::new();
+            let read = s.read_to_end(&mut all);
+            assert!(read.is_ok(), "{request:?}: {read:?}");
+            let text = String::from_utf8_lossy(&all);
+            assert!(text.contains(" 401"), "{request:?}: {text}");
+        }
+    }
+
+    #[test]
     fn a_body_read_to_its_end_keeps_the_connection() {
         let (addr, c) = intake();
         let mut s = std::net::TcpStream::connect(addr).unwrap();
@@ -1957,10 +2122,9 @@ mod tests {
             start.elapsed()
         );
         assert_eq!(c.get("cmqt_flush_messages_total"), 1);
-        // And the silent connection was closed by the server meanwhile.
-        let mut end = [0u8; 1];
-        assert_eq!(idle.read(&mut end).unwrap_or(0), 0);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        // The silent connection is still there (the idle wait is longer) and is served.
+        idle.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(exchange(&mut idle, &metrics_post()).contains(" 200"));
     }
 
     #[test]

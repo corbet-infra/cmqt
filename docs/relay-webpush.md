@@ -54,9 +54,10 @@ and only up to 3 KiB (413 above, by the announced length alone). The metrics and
 refuses a `Content-Length` above its 8 MiB by the length alone as well.
 
 A body that is announced and not read never holds a request thread: the HTTP library is vendored
-and patched for that (`vendor/tiny_http/VENDORED.md`). Every connection has a read and a write
-timeout of 10 s; nothing is allocated by an announced length; a body that is wanted and does not
-come ends the read after 10 s. An answer given while the request's body was not read to its end,
+and patched for that (`vendor/tiny_http/VENDORED.md`). Inside a request every read and write has
+10 s, a request head 30 s in all; between requests a connection may be idle for 75 s. Nothing is
+allocated by an announced length; a body that is wanted and does not come ends the read after
+10 s. An answer given while the request's body was not read to its end,
 chunked or not, carries `Connection: close` and the connection ends after it: the relay sits
 behind a proxy that shares its connections between clients, and no unread byte may ever be taken
 for the next request.
