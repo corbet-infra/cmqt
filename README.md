@@ -62,6 +62,8 @@ durable RabbitMQ queue to VictoriaMetrics over sealed UDP/IPv6. Format:
 `cmqt flush` also checks public names from outside ([docs/relay-probes.md](docs/relay-probes.md))
 and sends the alerts that need a person to phones by Web Push
 ([docs/relay-webpush.md](docs/relay-webpush.md)).
+Its HTTP library, tiny_http, is vendored with a small patch for timeouts and unread request
+bodies ([vendor/tiny_http/VENDORED.md](vendor/tiny_http/VENDORED.md)).
 
 | Command | Runs on | Config |
 |---|---|---|
@@ -82,7 +84,9 @@ bare name = `overview`); it connects to `wss://<same host>`, subscribes to
 real `<a href>` links, topology as SVG with every box linking to its device
 screen. Stale (`now - t > 3 x interval_s`), offline or never connected: a
 full-board "observability unreachable"; generation mismatch: "updating". For
-local work `?screen=srv&tld=internal&broker=ws://127.0.0.1:9001` replaces the host name.
+local work `?screen=srv&tld=internal` replaces the host name; the broker comes from the page's own
+origin, or for local work from the build (`CMQT_BROKER=ws://127.0.0.1:9001 npm run build`), never
+from the address bar: the page sends the screen login there.
 
 Bundle: see the build output (`dist/app.js`, about 344 KB, 108 KB gzipped, almost
 all of it mqtt.js).

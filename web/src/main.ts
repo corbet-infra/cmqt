@@ -30,14 +30,17 @@ const app = document.getElementById("app") as HTMLElement;
 const overlay = document.getElementById("overlay") as HTMLElement;
 
 // The browser derives everything from its own host name. For local work the
-// query string can stand in: ?screen=srv&tld=internal&broker=ws://127.0.0.1:9001
+// query string can stand in for the screen: ?screen=srv&tld=internal
 const q = new URLSearchParams(location.search);
 const fromHost = parseHost(location.hostname);
 const host: HostInfo | null =
   fromHost ?? (q.get("screen") ? { screen: q.get("screen") as string, tld: q.get("tld") === "ch" ? "ch" : "internal" } : null);
 // The relay serves both trees on one broker; the tree is the topic prefix. The broker is the page's own origin: the scheme
 // decides the service (https for the page, wss for the data, infra charter D87), so no provider host name and no path appear.
-const brokerUrl = q.get("broker") ?? `wss://${location.host}`;
+// Nothing a link says can name another broker: the page sends the screen login there. Only the build can
+// (CMQT_BROKER, for local work; see build.mjs).
+declare const __BROKER__: string;
+const brokerUrl = __BROKER__ || `wss://${location.host}`;
 const tree = host?.tld === "ch" ? "public" : "internal";
 // The relay's push endpoints are reached under the page's own origin (/push/...). Nothing a link or the page's content
 // says can change that: the screen password and the subscription go there. Only the build can name another address

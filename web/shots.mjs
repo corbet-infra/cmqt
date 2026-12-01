@@ -33,7 +33,7 @@ const mosquitto =
   process.env.MOSQUITTO_BIN ??
   join(execFileSync("nix", ["build", "nixpkgs#mosquitto", "--no-link", "--print-out-paths"]).toString().split("\n")[0], "bin/mosquitto");
 
-const [pBroker, pPub, pInt, pVm, pWeb] = await Promise.all([1, 2, 3, 4, 5].map(freePort));
+const [pBroker, pPub, pInt, pVm, pWebPub, pWebInt] = await Promise.all([1, 2, 3, 4, 5, 6].map(freePort));
 const kids = [];
 const run = (cmd, args, opts = {}) => {
   const c = spawn(cmd, args, { stdio: "ignore", ...opts });
@@ -88,14 +88,22 @@ createServer((req, res) => {
   res.end(JSON.stringify({ status: "success", data: { resultType: "vector", result } }));
 }).listen(pVm, "127.0.0.1");
 
-// --- static client
+// --- static client: the page takes its broker from the build only, so each door gets a build of its own
 const mime = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css" };
-createServer((req, res) => {
-  const f = join(root, "web/dist", req.url.split("?")[0] === "/" ? "index.html" : req.url.split("?")[0]);
-  if (!existsSync(f)) return res.writeHead(404).end();
-  res.setHeader("content-type", mime[f.slice(f.lastIndexOf("."))] ?? "application/octet-stream");
-  res.end(readFileSync(f));
-}).listen(pWeb, "127.0.0.1");
+const webPort = { public: pWebPub, internal: pWebInt };
+for (const [door, pDoor] of [["public", pPub], ["internal", pInt]]) {
+  const dist = join(tmp, `dist-${door}`);
+  execFileSync("node", ["build.mjs"], {
+    cwd: join(root, "web"),
+    env: { ...process.env, CMQT_BROKER: `ws://127.0.0.1:${pDoor}`, CMQT_DIST: dist },
+  });
+  createServer((req, res) => {
+    const f = join(dist, req.url.split("?")[0] === "/" ? "index.html" : req.url.split("?")[0]);
+    if (!existsSync(f)) return res.writeHead(404).end();
+    res.setHeader("content-type", mime[f.slice(f.lastIndexOf("."))] ?? "application/octet-stream");
+    res.end(readFileSync(f));
+  }).listen(webPort[door], "127.0.0.1");
+}
 
 await sleep(1000);
 writeFileSync(
@@ -108,7 +116,7 @@ await sleep(3500);
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM ?? "/usr/bin/chromium", args: ["--no-sandbox"] });
 const sizes = { desktop: { width: 1920, height: 1080 }, phone: { width: 390, height: 844 } };
 const url = (screen, door) =>
-  `http://127.0.0.1:${pWeb}/?screen=${encodeURIComponent(screen)}&tld=${door === "public" ? "ch" : "internal"}&broker=ws://127.0.0.1:${door === "public" ? pPub : pInt}`;
+  `http://127.0.0.1:${webPort[door]}/?screen=${encodeURIComponent(screen)}&tld=${door === "public" ? "ch" : "internal"}`;
 
 async function shoot(name, screen, door, size, extra) {
   const ctx = await browser.newContext({ viewport: sizes[size], colorScheme: "light" });
