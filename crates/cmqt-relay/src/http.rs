@@ -27,6 +27,8 @@ use tokio::runtime::{Handle, Runtime};
 const MAX_BODY: u64 = 8 * 1024 * 1024;
 static CACHE: std::sync::OnceLock<(std::sync::Mutex<crate::cache::Cache>, String)> =
     std::sync::OnceLock::new();
+/// Web Push, when `[webpush]` is configured.
+static PUSH: std::sync::OnceLock<crate::webpush::Handle> = std::sync::OnceLock::new();
 const DEFAULT_QUEUE: &str = "relay_datagrams";
 const DEFAULT_LOG_QUEUE: &str = "relay_log_datagrams";
 /// Without a queue a log request waits for unused rate itself; longer than this and it gets a 503.
@@ -525,6 +527,14 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
             pw.trim().to_string(),
         ));
     }
+    if let Some(w) = &cfg.webpush {
+        if CACHE.get().is_none() {
+            return Err(
+                "webpush needs screen_password_file (the login of its subscribe endpoint)".into(),
+            );
+        }
+        let _ = PUSH.set(crate::webpush::start(w, counters.clone())?);
+    }
     if let Some(kc) = cfg.keep.clone() {
         crate::keep::init(kc)?;
     }
@@ -683,6 +693,16 @@ fn handle(
     {
         let admin = p.ends_with("/admin/maintenance");
         maintenance_request(rq, auth.as_deref(), admin);
+        return;
+    }
+    if let Some(push) = PUSH.get()
+        && rq
+            .url()
+            .split('?')
+            .next()
+            .is_some_and(crate::webpush::is_push_path)
+    {
+        push_request(rq, push, auth.as_deref(), tokens);
         return;
     }
     if crate::keep::enabled()
@@ -1050,6 +1070,76 @@ pub fn cache_entries(topic: &str) -> Vec<(i64, Vec<u8>)> {
         .unwrap_or_default()
 }
 
+/// HTTP Basic as the user `screen` with the password `pw`.
+fn screen_ok(auth: Option<&str>, pw: &str) -> bool {
+    use base64::Engine;
+    auth.and_then(|a| a.strip_prefix("Basic "))
+        .and_then(|b| {
+            base64::engine::general_purpose::STANDARD
+                .decode(b.trim())
+                .ok()
+        })
+        .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()))
+}
+
+/// The push endpoints (`webpush::Handle::request`): `subscribe` and `test` take the screen
+/// login, `send` a device token, `vapid` nothing. A page on another origin is answered only
+/// when that origin is in `allow_origins` (CORS, preflight included).
+fn push_request(
+    mut rq: tiny_http::Request,
+    push: &crate::webpush::Handle,
+    auth: Option<&str>,
+    tokens: &[(String, String)],
+) {
+    let origin = rq
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().to_string());
+    let cors = push.svc.cors(origin.as_deref());
+    let path = rq.url().split('?').next().unwrap_or("").to_string();
+    let method = rq.method().to_string();
+    let preflight = method == "OPTIONS";
+    let (status, body) = if preflight {
+        (if cors.is_some() { 204 } else { 403 }, String::new())
+    } else {
+        let mut b = Vec::new();
+        let limit = crate::webpush::MAX_MESSAGE as u64 + 1;
+        let _ = rq.as_reader().take(limit).read_to_end(&mut b);
+        if b.len() as u64 == limit {
+            (413, r#"{"error":"too large"}"#.to_string())
+        } else {
+            let screen = CACHE.get().is_some_and(|(_, pw)| screen_ok(auth, pw));
+            let device = authorized(auth, tokens).is_some();
+            push.request(&method, &path, screen, device, &b)
+        }
+    };
+    let mut headers = vec![
+        ("Content-Type", "application/json"),
+        ("Cache-Control", "no-store"),
+    ];
+    if let Some(o) = cors {
+        headers.extend([("Access-Control-Allow-Origin", o), ("Vary", "Origin")]);
+        if preflight {
+            headers.extend([
+                ("Access-Control-Allow-Methods", "GET, POST, DELETE"),
+                (
+                    "Access-Control-Allow-Headers",
+                    "Authorization, Content-Type",
+                ),
+                ("Access-Control-Max-Age", "600"),
+            ]);
+        }
+    }
+    let mut r = tiny_http::Response::from_string(body).with_status_code(status);
+    for (k, v) in headers {
+        if let Ok(h) = tiny_http::Header::from_bytes(k, v) {
+            r = r.with_header(h);
+        }
+    }
+    let _ = rq.respond(r);
+}
+
 /// `GET .../api/v1/messages?topic=<prefix>&start=<s>&end=<s>&limit=<n>`: the box's output history as
 /// `{"status":"success","data":[{"topic","t":<s>,"payload":<json or string>}]}`; HTTP Basic, user `screen`.
 fn messages(
@@ -1058,16 +1148,7 @@ fn messages(
     cache: &Mutex<crate::cache::Cache>,
     pw: &str,
 ) -> (u16, String) {
-    use base64::Engine;
-    let ok = auth
-        .and_then(|a| a.strip_prefix("Basic "))
-        .and_then(|b| {
-            base64::engine::general_purpose::STANDARD
-                .decode(b.trim())
-                .ok()
-        })
-        .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()));
-    if !ok {
+    if !screen_ok(auth, pw) {
         return (401, String::new());
     }
     let topic = qparam(url, "topic").unwrap_or_default();

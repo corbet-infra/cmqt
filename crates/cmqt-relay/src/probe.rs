@@ -264,7 +264,7 @@ pub struct Outcome {
     pub failure: Option<Reason>,
 }
 
-fn timed_out(e: &std::io::Error) -> bool {
+pub(crate) fn timed_out(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -274,9 +274,9 @@ fn timed_out(e: &std::io::Error) -> bool {
 /// The socket under a hard deadline: every single read and write gets only the time that is left
 /// until it, and none once it has passed. So no run of small reads (a server that trickles bytes,
 /// inside the TLS handshake as well) can outlive the probe's timeout.
-struct Bounded<'a> {
-    sock: &'a TcpStream,
-    deadline: Instant,
+pub(crate) struct Bounded<'a> {
+    pub(crate) sock: &'a TcpStream,
+    pub(crate) deadline: Instant,
 }
 
 impl Bounded<'_> {
@@ -308,7 +308,7 @@ impl Write for Bounded<'_> {
 }
 
 /// The status of `HTTP/1.x NNN ...`.
-fn status_of(line: &[u8]) -> Option<u16> {
+pub(crate) fn status_of(line: &[u8]) -> Option<u16> {
     // The reason phrase is optional, so the code may be the last thing before the line end.
     let l = std::str::from_utf8(line).ok()?.trim_end();
     let mut it = l.split(' ');
@@ -319,19 +319,36 @@ fn status_of(line: &[u8]) -> Option<u16> {
     (code.len() == 3).then(|| code.parse().ok()).flatten()
 }
 
-fn attempt(
-    p: &Probe,
-    user_agent: &str,
+/// Resolve `host`, connect and complete a verified TLS handshake for that name, all before
+/// `deadline`. The socket comes back unwrapped: the caller puts it under `Bounded` again.
+pub(crate) fn open(
+    host: &str,
+    port: u16,
     tls: &Arc<rustls::ClientConfig>,
     deadline: Instant,
-    o: &mut Outcome,
-) -> Result<(), Reason> {
-    let addrs: Vec<_> = (p.host.as_str(), p.port)
+) -> Result<(TcpStream, rustls::ClientConnection), Reason> {
+    open_where(host, port, tls, deadline, |_| true)
+}
+
+/// `open`, connecting only to the resolved addresses `allowed` accepts; with none left the
+/// failure is `Connect`.
+pub(crate) fn open_where(
+    host: &str,
+    port: u16,
+    tls: &Arc<rustls::ClientConfig>,
+    deadline: Instant,
+    allowed: impl Fn(&std::net::IpAddr) -> bool,
+) -> Result<(TcpStream, rustls::ClientConnection), Reason> {
+    let addrs: Vec<_> = (host, port)
         .to_socket_addrs()
         .map_err(|_| Reason::Dns)?
         .collect();
     if addrs.is_empty() {
         return Err(Reason::Dns);
+    }
+    let addrs: Vec<_> = addrs.into_iter().filter(|a| allowed(&a.ip())).collect();
+    if addrs.is_empty() {
+        return Err(Reason::Connect);
     }
     // Every address gets an equal share of the time that is left.
     let (mut sock, mut slow) = (None, false);
@@ -354,14 +371,14 @@ fn attempt(
     } else {
         Reason::Connect
     })?;
-    let mut sock = Bounded {
+    let name = ServerName::try_from(host.to_string()).map_err(|_| Reason::Tls)?;
+    let mut conn = rustls::ClientConnection::new(tls.clone(), name).map_err(|_| Reason::Tls)?;
+    let mut io = Bounded {
         sock: &sock,
         deadline,
     };
-    let name = ServerName::try_from(p.host.clone()).map_err(|_| Reason::Tls)?;
-    let mut conn = rustls::ClientConnection::new(tls.clone(), name).map_err(|_| Reason::Tls)?;
     while conn.is_handshaking() {
-        conn.complete_io(&mut sock).map_err(|e| {
+        conn.complete_io(&mut io).map_err(|e| {
             if timed_out(&e) {
                 Reason::Timeout
             } else {
@@ -369,6 +386,21 @@ fn attempt(
             }
         })?;
     }
+    Ok((sock, conn))
+}
+
+fn attempt(
+    p: &Probe,
+    user_agent: &str,
+    tls: &Arc<rustls::ClientConfig>,
+    deadline: Instant,
+    o: &mut Outcome,
+) -> Result<(), Reason> {
+    let (sock, mut conn) = open(&p.host, p.port, tls, deadline)?;
+    let mut sock = Bounded {
+        sock: &sock,
+        deadline,
+    };
     // The handshake verified the chain and the name.
     o.not_after = conn
         .peer_certificates()
@@ -652,7 +684,7 @@ fn schedule(path: &str, tls: &Arc<rustls::ClientConfig>, emit: &Emit, c: &Arc<Co
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::net::TcpListener;
@@ -662,7 +694,7 @@ mod tests {
 
     /// A self-signed certificate for `localhost` and its key (PKCS#8 DER), made once per test
     /// run: no key material lives in the repository.
-    fn identity() -> &'static (CertificateDer<'static>, Vec<u8>) {
+    pub(crate) fn identity() -> &'static (CertificateDer<'static>, Vec<u8>) {
         static ID: std::sync::OnceLock<(CertificateDer<'static>, Vec<u8>)> =
             std::sync::OnceLock::new();
         ID.get_or_init(|| {
@@ -674,12 +706,12 @@ mod tests {
         })
     }
 
-    fn cert() -> CertificateDer<'static> {
+    pub(crate) fn cert() -> CertificateDer<'static> {
         identity().0.clone()
     }
 
     /// A client that trusts only the test certificate.
-    fn trusting() -> Arc<rustls::ClientConfig> {
+    pub(crate) fn trusting() -> Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert()).unwrap();
         tls_config_with(roots).unwrap()
