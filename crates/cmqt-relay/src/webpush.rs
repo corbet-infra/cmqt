@@ -12,7 +12,7 @@ use crate::metrics::Counters;
 use crate::probe::{self, Bounded};
 use crate::webpush_crypto::{self as crypto, Vapid};
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -48,8 +48,9 @@ const TTL: &str = "86400";
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Validity of a VAPID token (a push service accepts at most 24 hours).
 const TOKEN_S: u64 = 12 * 3600;
-/// Messages accepted within `RATE_WINDOW`; a further one is refused (429). Whoever holds a token
-/// cannot keep the relay busy with TLS handshakes to the push services.
+/// Messages accepted from ONE credential (a device token, or the screen login) within
+/// `RATE_WINDOW`; a further one of that credential is refused (429). Whoever holds a token cannot
+/// keep the relay busy with TLS handshakes to the push services, nor use up another's messages.
 const RATE_MAX: usize = 30;
 const RATE_WINDOW: Duration = Duration::from_secs(600);
 /// Bytes of a push service's answer read at most.
@@ -572,8 +573,9 @@ impl Service {
 pub struct Handle {
     pub svc: Arc<Service>,
     tx: SyncSender<Vec<u8>>,
-    /// When the last messages were accepted, at most `RATE_MAX` of them.
-    recent: Mutex<VecDeque<Instant>>,
+    /// Per credential, when its last messages were accepted (at most `RATE_MAX` each). The keys
+    /// are authenticated credentials only: as many as there are tokens, plus the screen login.
+    recent: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
 /// What `Handle::precheck` lets through: whether the request's body is to be read.
@@ -596,11 +598,12 @@ impl Handle {
         )
     }
 
-    /// Queue a payload for all subscriptions: 202; 429 beyond `RATE_MAX` messages in
-    /// `RATE_WINDOW`; 503 when the queue is full.
-    fn queue(&self, payload: Vec<u8>, now: Instant) -> (u16, String) {
+    /// Queue a payload for all subscriptions: 202; 429 beyond `RATE_MAX` messages of the
+    /// credential `who` in `RATE_WINDOW`; 503 when the queue is full.
+    fn queue(&self, payload: Vec<u8>, who: &str, now: Instant) -> (u16, String) {
         let n = lock(&self.svc.store).len();
-        let mut recent = lock(&self.recent);
+        let mut all = lock(&self.recent);
+        let recent = all.entry(who.to_string()).or_default();
         while recent
             .front()
             .is_some_and(|t| now.saturating_duration_since(*t) >= RATE_WINDOW)
@@ -660,7 +663,8 @@ impl Handle {
     }
 
     /// Answer a request to one of the push endpoints: status and JSON body. `screen` and `device`
-    /// say whether the request carried the screen login or a device token.
+    /// say whether the request carried the screen login or a device token (as one unnamed device).
+    #[cfg(test)]
     pub fn request(
         &self,
         method: &str,
@@ -669,17 +673,25 @@ impl Handle {
         device: bool,
         body: &[u8],
     ) -> (u16, String) {
-        self.request_at(Instant::now(), method, path, screen, device, body)
+        self.request_at(
+            Instant::now(),
+            method,
+            path,
+            screen,
+            device.then_some(""),
+            body,
+        )
     }
 
-    /// `request` with the clock given.
+    /// `request` with the clock given and the device named: `device` is the name of the token
+    /// the request carried, `None` without a valid one.
     pub fn request_at(
         &self,
         now: Instant,
         method: &str,
         path: &str,
         screen: bool,
-        device: bool,
+        device: Option<&str>,
         body: &[u8],
     ) -> (u16, String) {
         let error = |code: u16, e: &str| (code, serde_json::json!({"error": e}).to_string());
@@ -733,13 +745,13 @@ impl Handle {
                     }
                 }
             }
-            ("POST", "send") if !device => unauthorized(),
-            ("POST", "send") => match message_payload(body) {
-                Ok(p) => self.queue(p, now),
-                Err(e) => error(400, &e),
+            ("POST", "send") => match (device, message_payload(body)) {
+                (None, _) => unauthorized(),
+                (Some(name), Ok(p)) => self.queue(p, &format!("device:{name}"), now),
+                (Some(_), Err(e)) => error(400, &e),
             },
             ("POST", "test") if !screen => unauthorized(),
-            ("POST", "test") => self.queue(test_payload(), now),
+            ("POST", "test") => self.queue(test_payload(), "screen", now),
             (_, "vapid" | "subscribe" | "send" | "test") => error(405, "method"),
             _ => error(404, "not found"),
         }
@@ -1308,60 +1320,71 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn at_most_thirty_messages_in_ten_minutes() {
+    fn at_most_thirty_messages_in_ten_minutes_per_credential() {
         let d = dir("rate");
         let (h, rx, c) = service(&d.join("s.json"));
         let t0 = Instant::now();
-        let send = |after: Duration| {
+        let send = |who: &str, after: Duration| {
             let r = h.request_at(
                 t0 + after,
                 "POST",
                 "/push/send",
                 false,
-                true,
+                Some(who),
                 br#"{"title":"x"}"#,
             );
             let _ = rx.try_recv(); // the dispatcher of this test: keep the queue empty
             r.0
         };
+        let test = |after: Duration| {
+            let r = h.request_at(t0 + after, "POST", "/push/test", true, None, b"");
+            let _ = rx.try_recv();
+            r.0
+        };
         for i in 0..RATE_MAX {
-            assert_eq!(send(Duration::from_secs(i as u64)), 202, "message {i}");
+            assert_eq!(
+                send("noisy", Duration::from_secs(i as u64)),
+                202,
+                "message {i}"
+            );
         }
-        // The 31st, and the test message too: one budget for everything that is sent.
-        assert_eq!(send(Duration::from_secs(60)), 429);
+        // The 31st of the same token is refused ...
+        assert_eq!(send("noisy", Duration::from_secs(60)), 429);
+        assert_eq!(c.get("cmqt_flush_push_rate_limited_total"), 1);
+        // ... while another token and the screen login have their own thirty.
+        for i in 0..RATE_MAX {
+            assert_eq!(
+                send("box", Duration::from_secs(60 + i as u64)),
+                202,
+                "box {i}"
+            );
+            assert_eq!(test(Duration::from_secs(60 + i as u64)), 202, "test {i}");
+        }
+        assert_eq!(send("box", Duration::from_secs(120)), 429);
+        assert_eq!(test(Duration::from_secs(120)), 429);
+        assert_eq!(c.get("cmqt_flush_push_rate_limited_total"), 3);
+        assert_eq!(c.get("cmqt_flush_push_requests_total"), 3 * RATE_MAX as u64);
+        // Ten minutes after its first one a token has room for one again, and only one.
+        assert_eq!(send("noisy", RATE_WINDOW - Duration::from_secs(1)), 429);
+        assert_eq!(send("noisy", RATE_WINDOW), 202);
+        assert_eq!(send("noisy", RATE_WINDOW), 429);
+        // A refused or an invalid message does not use up the budget.
+        let late = t0 + RATE_WINDOW * 3;
         assert_eq!(
-            h.request_at(
-                t0 + Duration::from_secs(61),
-                "POST",
-                "/push/test",
-                true,
-                false,
-                b""
-            )
-            .0,
-            429
-        );
-        assert_eq!(c.get("cmqt_flush_push_rate_limited_total"), 2);
-        assert_eq!(c.get("cmqt_flush_push_requests_total"), RATE_MAX as u64);
-        // Ten minutes after the first one there is room for one again, and only one.
-        assert_eq!(send(RATE_WINDOW - Duration::from_secs(1)), 429);
-        assert_eq!(send(RATE_WINDOW), 202);
-        assert_eq!(send(RATE_WINDOW), 429);
-        // A refused message does not use up the budget: an invalid one neither.
-        assert_eq!(
-            h.request_at(
-                t0 + RATE_WINDOW * 3,
-                "POST",
-                "/push/send",
-                false,
-                true,
-                b"{}"
-            )
-            .0,
+            h.request_at(late, "POST", "/push/send", false, Some("noisy"), b"{}")
+                .0,
             400
         );
+        assert_eq!(
+            h.request_at(late, "POST", "/push/send", false, None, br#"{"title":"x"}"#)
+                .0,
+            401
+        );
         for i in 0..RATE_MAX {
-            assert_eq!(send(RATE_WINDOW * 3 + Duration::from_secs(i as u64)), 202);
+            assert_eq!(
+                send("noisy", RATE_WINDOW * 3 + Duration::from_secs(i as u64)),
+                202
+            );
         }
         let _ = std::fs::remove_dir_all(&d);
     }

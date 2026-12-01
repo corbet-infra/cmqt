@@ -674,7 +674,7 @@ fn handle(
     tokens: &[(String, String)],
     state: &Mutex<State>,
     logs: &Mutex<LogState>,
-    c: &Arc<Counters>,
+    c: &Counters,
     focus: &crate::watch::SharedFocus,
 ) {
     let hdr = |n: &'static str| {
@@ -702,7 +702,7 @@ fn handle(
         .filter(|p| p.ends_with("/maintenance"))
     {
         let admin = p.ends_with("/admin/maintenance");
-        maintenance_request(rq, auth.as_deref(), admin, c);
+        maintenance_request(rq, auth.as_deref(), admin);
         return;
     }
     if let Some(push) = PUSH.get()
@@ -713,7 +713,7 @@ fn handle(
             .is_some_and(crate::webpush::is_push_path)
     {
         let screen_password = CACHE.get().map(|(_, pw)| pw.as_str());
-        push_request(rq, push, auth.as_deref(), tokens, screen_password, c);
+        push_request(rq, push, auth.as_deref(), tokens, screen_password);
         return;
     }
     if crate::keep::enabled()
@@ -723,7 +723,7 @@ fn handle(
             .next()
             .is_some_and(|p| p.ends_with("/keep") || p.ends_with("/keep/export"))
     {
-        keep_request(rq, auth.as_deref(), c);
+        keep_request(rq, auth.as_deref());
         return;
     }
     if *rq.method() == tiny_http::Method::Get
@@ -735,7 +735,7 @@ fn handle(
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
             r = r.with_header(h);
         }
-        answer(rq, r, c);
+        let _ = rq.respond(r);
         return;
     }
     let who = authorized(auth.as_deref(), tokens);
@@ -779,7 +779,7 @@ fn handle(
         if let Ok(h) = tiny_http::Header::from_bytes("Cache-Control", "no-store") {
             r = r.with_header(h);
         }
-        answer(rq, r, c);
+        let _ = rq.respond(r);
         return;
     }
     let status = if who.is_none() {
@@ -787,11 +787,15 @@ fn handle(
         401
     } else if *rq.method() != tiny_http::Method::Post || !(path_ok || logs_ok) {
         404
+    } else if rq.body_length().is_some_and(|n| n as u64 > MAX_BODY) {
+        // Larger than any body that is taken: refused by its announced length, nothing is read
+        // (the HTTP library then closes the connection instead of taking the body in).
+        400
     } else {
         let _slot = if logs_ok {
             let Some(slot) = LogSlot::take() else {
                 c.add("cmqt_flush_log_busy_total", 1);
-                answer(rq, tiny_http::Response::empty(503), c);
+                let _ = rq.respond(tiny_http::Response::empty(503));
                 return;
             };
             Some(slot)
@@ -826,7 +830,7 @@ fn handle(
                     }
                     Ok(frames) => send_logs(&frames, logs, c),
                 };
-                intake_answer(rq, status, c);
+                let _ = rq.respond(tiny_http::Response::empty(status));
                 return;
             }
             match prepare_zstd(&body, c) {
@@ -839,24 +843,13 @@ fn handle(
             }
         }
     };
-    intake_answer(rq, status, c);
-}
-
-/// The answer of the metrics and log intake. A 200 means the body was read to its end and is
-/// given on the spot, as it always was; everything else (unauthorised, unknown path, too large,
-/// invalid, hand-over failed) may leave a body unread and goes through `answer`.
-fn intake_answer(rq: tiny_http::Request, status: u16, c: &Arc<Counters>) {
-    if status == 200 {
-        let _ = rq.respond(tiny_http::Response::empty(status));
-    } else {
-        answer(rq, tiny_http::Response::empty(status), c);
-    }
+    let _ = rq.respond(tiny_http::Response::empty(status));
 }
 
 /// `/hist/keep` (admin login): GET lists the orders and the measured size; POST `{"prefix","end"}`
 /// (end in unix seconds, optional) orders a keep after writing out what RAM holds; DELETE
 /// `?prefix=` stops one. `/hist/keep/export?topic=&start=&end=` streams the kept messages.
-fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>, c: &Arc<Counters>) {
+fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>) {
     let json = |code: u16, body: String| {
         let mut r = tiny_http::Response::from_string(body).with_status_code(code);
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
@@ -865,7 +858,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>, c: &Arc<Counters
         r
     };
     if !crate::keep::admin_ok(auth) {
-        answer(rq, tiny_http::Response::empty(401), c);
+        let _ = rq.respond(tiny_http::Response::empty(401));
         return;
     }
     let url = rq.url().to_string();
@@ -887,7 +880,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>, c: &Arc<Counters
             None,
             None,
         );
-        answer(rq, r, c);
+        let _ = rq.respond(r);
         return;
     }
     let resp = match rq.method() {
@@ -924,7 +917,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>, c: &Arc<Counters
         }
         _ => json(405, String::new()),
     };
-    answer(rq, resp, c);
+    let _ = rq.respond(resp);
 }
 
 fn qparam(url: &str, k: &str) -> Option<String> {
@@ -1022,12 +1015,7 @@ fn maint_load(path: &str) {
 
 /// `/admin/maintenance` (admin login): POST `{"reason"}` sets, DELETE clears, GET shows. The public
 /// `/maintenance` (GET) shows the same marker to the status page.
-fn maintenance_request(
-    mut rq: tiny_http::Request,
-    auth: Option<&str>,
-    admin: bool,
-    c: &Arc<Counters>,
-) {
+fn maintenance_request(mut rq: tiny_http::Request, auth: Option<&str>, admin: bool) {
     let json = |code: u16, body: String| {
         let mut r = tiny_http::Response::from_string(body).with_status_code(code);
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
@@ -1039,11 +1027,11 @@ fn maintenance_request(
         r
     };
     if !admin {
-        answer(rq, json(200, maint_json()), c);
+        let _ = rq.respond(json(200, maint_json()));
         return;
     }
     if !crate::keep::admin_ok(auth) {
-        answer(rq, tiny_http::Response::empty(401), c);
+        let _ = rq.respond(tiny_http::Response::empty(401));
         return;
     }
     let resp = match rq.method() {
@@ -1076,7 +1064,7 @@ fn maintenance_request(
         }
         _ => json(405, String::new()),
     };
-    answer(rq, resp, c);
+    let _ = rq.respond(resp);
 }
 
 pub fn cache_topics(prefix: &str) -> Vec<String> {
@@ -1109,50 +1097,6 @@ fn screen_ok(auth: Option<&str>, pw: &str) -> bool {
         .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()))
 }
 
-/// Answers that may wait for their client at once, each on a thread of its own (`answer`).
-const UNREAD_MAX: usize = 16;
-static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// Answer a request. EVERY answer goes through here, except the 200 of the metrics and log
-/// intake, whose body was read to its end.
-///
-/// The HTTP library reads what is left of an announced body when the request is dropped, on the
-/// thread that drops it, and it has no read timeout: a client that announces a body and never
-/// sends it would hold that thread for as long as it likes, and three of them the whole intake.
-/// So a request that announced a body is answered and dropped on a short-lived thread of its
-/// own, and the request thread goes on at once. Only `UNREAD_MAX` of them wait at a time; past
-/// that the answer is given here after all (counted). A request without a body is answered here.
-fn answer<R>(rq: tiny_http::Request, response: tiny_http::Response<R>, c: &Arc<Counters>)
-where
-    R: Read + Send + 'static,
-{
-    use std::sync::atomic::Ordering;
-    // `None` is no body at all, or a chunked one, which the library does not read on drop.
-    if !rq.body_length().is_some_and(|n| n > 0) {
-        let _ = rq.respond(response);
-        return;
-    }
-    if UNREAD.fetch_add(1, Ordering::Relaxed) >= UNREAD_MAX {
-        UNREAD.fetch_sub(1, Ordering::Relaxed);
-        c.add("cmqt_flush_http_unread_inline_total", 1);
-        let _ = rq.respond(response);
-        return;
-    }
-    c.add("cmqt_flush_http_answer_threads_total", 1);
-    let started = std::thread::Builder::new()
-        .name("answer".into())
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let _ = rq.respond(response);
-            UNREAD.fetch_sub(1, Ordering::Relaxed);
-        });
-    if started.is_err() {
-        // No thread: the request was dropped with the closure, which answers it with a 500 here.
-        UNREAD.fetch_sub(1, Ordering::Relaxed);
-        c.add("cmqt_flush_http_unread_inline_total", 1);
-    }
-}
-
 /// The push endpoints (`webpush::Handle::request`): `subscribe` and `test` take the screen
 /// login, `send` a device token, `vapid` nothing. Who may ask is settled BEFORE any body is read,
 /// and a body is read only where one is wanted and announced as small enough. A page on another
@@ -1163,7 +1107,6 @@ fn push_request(
     auth: Option<&str>,
     tokens: &[(String, String)],
     screen_password: Option<&str>,
-    c: &Arc<Counters>,
 ) {
     use crate::webpush::{Body, Handle};
     let origin = rq
@@ -1179,8 +1122,8 @@ fn push_request(
         (if cors.is_some() { 204 } else { 403 }, String::new())
     } else {
         let screen = screen_password.is_some_and(|pw| screen_ok(auth, pw));
-        let device = authorized(auth, tokens).is_some();
-        match Handle::precheck(&method, &path, screen, device, rq.body_length()) {
+        let device = authorized(auth, tokens);
+        match Handle::precheck(&method, &path, screen, device.is_some(), rq.body_length()) {
             Err(answer) => answer,
             Ok(wanted) => {
                 let mut b = Vec::new();
@@ -1189,7 +1132,7 @@ fn push_request(
                     let n = rq.body_length().unwrap_or(0) as u64;
                     let _ = rq.as_reader().take(n).read_to_end(&mut b);
                 }
-                push.request(&method, &path, screen, device, &b)
+                push.request_at(Instant::now(), &method, &path, screen, device, &b)
             }
         }
     };
@@ -1216,7 +1159,7 @@ fn push_request(
             r = r.with_header(h);
         }
     }
-    answer(rq, r, c);
+    let _ = rq.respond(r);
 }
 
 /// `GET .../api/v1/messages?topic=<prefix>&start=<s>&end=<s>&limit=<n>`: the box's output history as
@@ -1570,11 +1513,10 @@ mod tests {
         let (push, _rx, _c) = crate::webpush::tests::service(&d.join("s.json"));
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
         let addr = server.server_addr().to_ip().unwrap();
-        let c = Counters::new(COUNTERS);
         let tokens = vec![("box".to_string(), "0123456789abcdefTOKEN".to_string())];
         // ONE request thread: a request that held it would starve every later one.
         std::thread::spawn({
-            let (server, c) = (server.clone(), c.clone());
+            let server = server.clone();
             move || {
                 for rq in server.incoming_requests() {
                     let auth = rq
@@ -1582,7 +1524,7 @@ mod tests {
                         .iter()
                         .find(|h| h.field.equiv("Authorization"))
                         .map(|h| h.value.as_str().to_string());
-                    push_request(rq, &push, auth.as_deref(), &tokens, Some("pw"), &c);
+                    push_request(rq, &push, auth.as_deref(), &tokens, Some("pw"));
                 }
             }
         });
@@ -1622,7 +1564,6 @@ mod tests {
         // All three connections are still open and silent, and the one request thread answers.
         let (_s, status) = ask("GET /push/vapid HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(status.contains(" 200"), "{status}");
-        assert_eq!(c.get("cmqt_flush_http_unread_inline_total"), 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -1682,15 +1623,29 @@ mod tests {
         (addr, c)
     }
 
-    /// The tests that leave connections stalled run one at a time: the answer threads are
-    /// limited for the whole process.
+    /// The tests that leave connections stalled run one at a time.
     static STALLING: Mutex<()> = Mutex::new(());
 
     /// Send `request` and return the connection (still open) and the status line of the answer.
     fn ask(addr: std::net::SocketAddr, request: &str) -> (std::net::TcpStream, String) {
-        use std::io::Write;
+        ask_within(addr, request, Duration::from_secs(5))
+    }
+
+    /// `ask`, waiting up to `patience` for the answer.
+    fn ask_within(
+        addr: std::net::SocketAddr,
+        request: &str,
+        patience: Duration,
+    ) -> (std::net::TcpStream, String) {
         let mut s = std::net::TcpStream::connect(addr).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_read_timeout(Some(patience)).unwrap();
+        let status = exchange(&mut s, request);
+        (s, status)
+    }
+
+    /// Send `request` on an open connection; the status line of the answer.
+    fn exchange(s: &mut std::net::TcpStream, request: &str) -> String {
+        use std::io::Write;
         s.write_all(request.as_bytes()).unwrap();
         let (mut got, mut buf) = (Vec::new(), [0u8; 512]);
         while !got.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1699,12 +1654,20 @@ mod tests {
                 other => panic!("no answer to {request:?}: {other:?}"),
             }
         }
-        let status = String::from_utf8_lossy(&got)
+        String::from_utf8_lossy(&got)
             .lines()
             .next()
             .unwrap_or("")
-            .to_string();
-        (s, status)
+            .to_string()
+    }
+
+    /// A complete metrics POST with a valid token.
+    fn metrics_post() -> String {
+        let body = r#"{"resourceMetrics":[]}"#;
+        format!(
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
     }
 
     /// A request on an early path announces a body of 100 000 bytes and never sends it. It gets
@@ -1719,18 +1682,9 @@ mod tests {
             ),
         );
         assert!(got.contains(status), "{request_line}: {got}");
-        let body = r#"{"resourceMetrics":[]}"#;
-        let (_s, got) = ask(
-            addr,
-            &format!(
-                "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            ),
-        );
+        let (_s, got) = ask(addr, &metrics_post());
         assert!(got.contains(" 200"), "metrics after {request_line}: {got}");
-        // The stalled request was answered on a thread of its own, the metrics request was not.
-        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 1);
-        assert_eq!(c.get("cmqt_flush_http_unread_inline_total"), 0);
+        assert_eq!(c.get("cmqt_flush_messages_total"), 1);
     }
 
     fn bearer_header() -> String {
@@ -1794,34 +1748,120 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_metrics_request_is_answered_on_the_request_thread() {
-        // The 200 of the intake does not take the detour, although it announced a body.
+    fn a_small_unread_body_is_skipped_and_the_connection_goes_on() {
+        let _one_at_a_time = lock(&STALLING);
         let (addr, c) = intake();
-        for (path, body) in [
-            ("/v1/metrics", r#"{"resourceMetrics":[]}"#),
-            ("/v1/logs", r#"{"resourceLogs":[]}"#),
-        ] {
-            let (_s, got) = ask(
-                addr,
-                &format!(
-                    "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                ),
-            );
-            assert!(got.contains(" 200"), "{path}: {got}");
-        }
-        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 0);
+        // Refused without its body being read; the body arrives afterwards, then a second request.
+        let (mut s, got) = ask(
+            addr,
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n",
+        );
+        assert!(got.contains(" 401"), "{got}");
+        let got = exchange(&mut s, &format!("{}{}", "x".repeat(5000), metrics_post()));
+        assert!(
+            got.contains(" 200"),
+            "second request on the connection: {got}"
+        );
         assert_eq!(c.get("cmqt_flush_messages_total"), 1);
-        assert_eq!(c.get("cmqt_flush_log_requests_total"), 1);
-        // An invalid body is not a 200: that answer does take it.
-        let (_s, got) = ask(
+    }
+
+    #[test]
+    fn a_large_unread_body_ends_the_connection_unread() {
+        use std::io::Write;
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        let (mut s, got) = ask(
+            addr,
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n",
+        );
+        assert!(got.contains(" 401"), "{got}");
+        // What follows on this connection is not read as a body and never taken for a request.
+        let _ = s.write_all(metrics_post().as_bytes());
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+        assert_eq!(c.get("cmqt_flush_messages_total"), 0);
+        // A new connection is served.
+        assert!(ask(addr, &metrics_post()).1.contains(" 200"));
+    }
+
+    #[test]
+    fn an_absurd_content_length_is_refused_and_not_allocated() {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        let basic = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode("screen:pw")
+        };
+        // The largest length a header can announce, and one that is merely enormous (a terabyte).
+        for length in [usize::MAX.to_string(), (1u64 << 40).to_string()] {
+            for (line, headers, status) in [
+                ("POST /v1/metrics", String::new(), " 401"),
+                ("POST /v1/metrics", bearer_header(), " 400"),
+                ("POST /v1/logs", bearer_header(), " 400"),
+                (
+                    "POST /push/subscribe",
+                    format!("Authorization: Basic {basic}\r\n"),
+                    " 413",
+                ),
+                ("POST /push/send", bearer_header(), " 413"),
+                ("GET /maintenance", String::new(), " 200"),
+            ] {
+                let (_open, got) = ask(
+                    addr,
+                    &format!(
+                        "{line} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: {length}\r\n\r\n"
+                    ),
+                );
+                assert!(got.contains(status), "{line} with {length}: {got}");
+                // The process is alive and its one request thread is free.
+                assert!(
+                    ask(addr, &metrics_post()).1.contains(" 200"),
+                    "after {line} with {length}"
+                );
+            }
+        }
+        assert_eq!(c.get("cmqt_flush_messages_total"), 12);
+    }
+
+    #[test]
+    fn a_wanted_body_that_never_comes_frees_the_thread_within_the_timeout() {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        // A connection that says nothing at all.
+        let mut idle = std::net::TcpStream::connect(addr).unwrap();
+        idle.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        // A valid token and a body that is wanted, announced and never sent: the request thread
+        // reads it, and the read ends with the connection's read timeout of 10 s.
+        let start = Instant::now();
+        let (_open, got) = ask_within(
             addr,
             &format!(
-                "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{]"
+                "POST /v1/metrics HTTP/1.1\r\nHost: x\r\n{}Content-Length: 5000\r\n\r\n",
+                bearer_header()
             ),
+            Duration::from_secs(20),
         );
+        let waited = start.elapsed();
         assert!(got.contains(" 400"), "{got}");
-        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 1);
+        assert!(
+            waited >= Duration::from_secs(9) && waited < Duration::from_secs(14),
+            "{waited:?}"
+        );
+        // The thread is free again at once.
+        let start = Instant::now();
+        assert!(ask(addr, &metrics_post()).1.contains(" 200"));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(c.get("cmqt_flush_messages_total"), 1);
+        // And the silent connection was closed by the server meanwhile.
+        let mut end = [0u8; 1];
+        assert_eq!(idle.read(&mut end).unwrap_or(0), 0);
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
