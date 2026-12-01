@@ -5,7 +5,9 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering}; // PATCH (cmqt)
+use std::sync::mpsc::{Receiver, Sender}; // PATCH (cmqt): Receiver
+use std::sync::Arc; // PATCH (cmqt)
 
 use crate::util::{EqualReader, FusedReader};
 use crate::{HTTPVersion, Header, Method, Response, StatusCode};
@@ -75,9 +77,36 @@ pub struct Request {
     // If Some, a message must be sent after responding
     notify_when_responded: Option<Sender<()>>,
 
-    // PATCH (cmqt): tells how many bytes of the body were left unread when the
-    // body reader was dropped; taken over by the connection (see `EqualReader`).
-    unread_body: Option<std::sync::mpsc::Receiver<usize>>,
+    // PATCH (cmqt): true while the body has not been read to its end, and the channel
+    // that closes when the body reader is dropped; the connection takes both.
+    body_pending: Arc<AtomicBool>,
+    body_gone: Option<Receiver<()>>,
+}
+
+/// PATCH (cmqt): a body reader that knows whether it was read to its end. `left` counts down
+/// a Content-Length; `None` is a chunked body, which ends with a read of nothing.
+struct TrackedBody<R> {
+    inner: R,
+    left: Option<usize>,
+    pending: Arc<AtomicBool>,
+    _gone: Sender<()>,
+}
+
+impl<R: Read> Read for TrackedBody<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let ended = match self.left.as_mut() {
+            Some(left) => {
+                *left = left.saturating_sub(n);
+                *left == 0
+            }
+            None => n == 0 && !buf.is_empty(),
+        };
+        if ended {
+            self.pending.store(false, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
 }
 
 struct NotifyOnDrop<R> {
@@ -189,7 +218,20 @@ where
 
     // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
     // content-length headers
-    let mut unread_body = None; // PATCH (cmqt)
+    // PATCH (cmqt): bodies that stay on the socket are tracked (see `TrackedBody`).
+    let body_pending = Arc::new(AtomicBool::new(false));
+    let mut body_gone = None;
+    let mut tracked = |inner: Box<dyn Read + Send + 'static>, left: Option<usize>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        body_pending.store(true, Ordering::Relaxed);
+        body_gone = Some(rx);
+        Box::new(TrackedBody {
+            inner,
+            left,
+            pending: body_pending.clone(),
+            _gone: tx,
+        }) as Box<dyn Read + Send + 'static>
+    };
     let reader = if connection_upgrade {
         // if we have a `Connection: upgrade`, always keeping the whole reader
         Box::new(source_data) as Box<dyn Read + Send + 'static>
@@ -217,14 +259,13 @@ where
 
             Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
         } else {
-            let (data_reader, left) = EqualReader::new(source_data, content_length);
-            unread_body = Some(left); // PATCH (cmqt)
-            Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
+            let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
+            tracked(Box::new(FusedReader::new(data_reader)), Some(content_length)) // PATCH (cmqt)
         }
     } else if transfer_encoding.is_some() {
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
-        Box::new(FusedReader::new(Decoder::new(source_data))) as Box<dyn Read + Send + 'static>
+        tracked(Box::new(FusedReader::new(Decoder::new(source_data))), None) // PATCH (cmqt)
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data
@@ -244,14 +285,15 @@ where
         body_length: content_length,
         must_send_continue: expects_continue,
         notify_when_responded: None,
-        unread_body, // PATCH (cmqt)
+        body_pending, // PATCH (cmqt)
+        body_gone,    // PATCH (cmqt)
     })
 }
 
 impl Request {
-    /// PATCH (cmqt): hands the unread-body channel to the connection.
-    pub(crate) fn take_unread_body(&mut self) -> Option<std::sync::mpsc::Receiver<usize>> {
-        self.unread_body.take()
+    /// PATCH (cmqt): hands the state of the body to the connection.
+    pub(crate) fn take_body_watch(&mut self) -> Option<(Arc<AtomicBool>, Receiver<()>)> {
+        Some((self.body_pending.clone(), self.body_gone.take()?))
     }
 
     /// Returns true if the request was made through HTTPS.
@@ -459,6 +501,14 @@ impl Request {
         let mut writer = self.extract_writer_impl();
 
         let do_not_send_body = self.method == Method::Head;
+
+        // PATCH (cmqt): an answer given while the request's body is unread ends the
+        // connection, and says so.
+        let response = if self.body_pending.load(Ordering::Relaxed) {
+            response.closing()
+        } else {
+            response
+        };
 
         Self::ignore_client_closing_errors(response.raw_print(
             writer.by_ref(),

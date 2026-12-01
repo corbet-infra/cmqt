@@ -285,6 +285,14 @@ where
         self.headers.push(header);
     }
 
+    /// PATCH (cmqt): the same response with `Connection: close`, which `add_header` refuses:
+    /// for the answer to a request whose body was not read to its end.
+    pub(crate) fn closing(mut self) -> Response<R> {
+        self.headers
+            .push(Header::from_bytes(&b"Connection"[..], &b"close"[..]).unwrap());
+        self
+    }
+
     /// Returns the same request, but with an additional header.
     ///
     /// Some headers cannot be modified and some other have a
