@@ -55,9 +55,11 @@ refuses a `Content-Length` above its 8 MiB by the length alone as well.
 
 A body that is announced and not read never holds a request thread: the HTTP library is vendored
 and patched for that (`vendor/tiny_http/VENDORED.md`). Every connection has a read and a write
-timeout of 10 s; what a refused request left unread is skipped on the connection's own thread, up
-to 64 KiB, and beyond that the connection is closed; nothing is allocated by an announced length.
-A body that is wanted and does not come ends the read after 10 s.
+timeout of 10 s; nothing is allocated by an announced length; a body that is wanted and does not
+come ends the read after 10 s. An answer given while the request's body was not read to its end,
+chunked or not, carries `Connection: close` and the connection ends after it: the relay sits
+behind a proxy that shares its connections between clients, and no unread byte may ever be taken
+for the next request.
 
 Counters (on `/metrics` and, with the relay's own series, on the box):
 `cmqt_flush_push_requests_total`, `cmqt_flush_push_dropped_total`, `cmqt_flush_push_sent_total`,

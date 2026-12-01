@@ -1645,6 +1645,11 @@ mod tests {
 
     /// Send `request` on an open connection; the status line of the answer.
     fn exchange(s: &mut std::net::TcpStream, request: &str) -> String {
+        head_of(s, request).lines().next().unwrap_or("").to_string()
+    }
+
+    /// Send `request` on an open connection; the head of the answer, lower case.
+    fn head_of(s: &mut std::net::TcpStream, request: &str) -> String {
         use std::io::Write;
         s.write_all(request.as_bytes()).unwrap();
         let (mut got, mut buf) = (Vec::new(), [0u8; 512]);
@@ -1654,11 +1659,19 @@ mod tests {
                 other => panic!("no answer to {request:?}: {other:?}"),
             }
         }
-        String::from_utf8_lossy(&got)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .to_string()
+        String::from_utf8_lossy(&got).to_lowercase()
+    }
+
+    /// What still comes from the server on `s` after `more` was sent: nothing, when the
+    /// connection was ended and `more` never read as a request.
+    fn after(s: &mut std::net::TcpStream, more: &str) -> String {
+        use std::io::Write;
+        let _ = s.write_all(more.as_bytes());
+        // Nothing more will be sent: the server need not wait for it.
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut rest = Vec::new();
+        let _ = s.read_to_end(&mut rest);
+        String::from_utf8_lossy(&rest).into_owned()
     }
 
     /// A complete metrics POST with a valid token.
@@ -1748,41 +1761,91 @@ mod tests {
     }
 
     #[test]
-    fn a_small_unread_body_is_skipped_and_the_connection_goes_on() {
+    fn an_unread_body_ends_the_connection_and_is_never_read_as_a_request() {
         let _one_at_a_time = lock(&STALLING);
         let (addr, c) = intake();
-        // Refused without its body being read; the body arrives afterwards, then a second request.
-        let (mut s, got) = ask(
-            addr,
-            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 5000\r\n\r\n",
-        );
-        assert!(got.contains(" 401"), "{got}");
-        let got = exchange(&mut s, &format!("{}{}", "x".repeat(5000), metrics_post()));
-        assert!(
-            got.contains(" 200"),
-            "second request on the connection: {got}"
-        );
-        assert_eq!(c.get("cmqt_flush_messages_total"), 1);
-    }
-
-    #[test]
-    fn a_large_unread_body_ends_the_connection_unread() {
-        use std::io::Write;
-        let _one_at_a_time = lock(&STALLING);
-        let (addr, c) = intake();
-        let (mut s, got) = ask(
-            addr,
-            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n",
-        );
-        assert!(got.contains(" 401"), "{got}");
-        // What follows on this connection is not read as a body and never taken for a request.
-        let _ = s.write_all(metrics_post().as_bytes());
-        let mut rest = Vec::new();
-        let _ = s.read_to_end(&mut rest);
-        assert!(rest.is_empty(), "{:?}", String::from_utf8_lossy(&rest));
+        // Refused without its body being read: the answer says the connection ends.
+        for length in [5000, 100_000] {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let head = head_of(
+                &mut s,
+                &format!(
+                    "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\n"
+                ),
+            );
+            assert!(head.starts_with("http/1.1 401"), "{head}");
+            assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+            // What follows on this connection, a whole valid request, is never answered.
+            assert_eq!(after(&mut s, &metrics_post()), "");
+        }
         assert_eq!(c.get("cmqt_flush_messages_total"), 0);
         // A new connection is served.
         assert!(ask(addr, &metrics_post()).1.contains(" 200"));
+    }
+
+    #[test]
+    fn an_unread_chunked_body_ends_the_connection_and_is_never_read_as_a_request() {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let head = head_of(
+            &mut s,
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        assert!(head.starts_with("http/1.1 401"), "{head}");
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+        // The "body": a complete, valid, authorised request where the first chunk would start.
+        // Upstream read it as the next request of this connection and answered it.
+        assert_eq!(after(&mut s, &metrics_post()), "");
+        assert_eq!(c.get("cmqt_flush_messages_total"), 0);
+        // The same on a path that answers 200 without reading: the public maintenance marker.
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let head = head_of(
+            &mut s,
+            "GET /maintenance HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
+        assert_eq!(after(&mut s, &metrics_post()), "");
+        assert_eq!(c.get("cmqt_flush_messages_total"), 0);
+        assert!(ask(addr, &metrics_post()).1.contains(" 200"));
+    }
+
+    #[test]
+    fn a_body_read_to_its_end_keeps_the_connection() {
+        let (addr, c) = intake();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let bearer = bearer_header();
+        // A body above the library's small-body buffer, read by the intake to its end.
+        let body = format!("{}{}", r#"{"resourceMetrics":[]}"#, " ".repeat(5000));
+        let large = format!(
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\n{bearer}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        // A chunked body, read to its last chunk.
+        let chunked = format!(
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\n{bearer}Transfer-Encoding: chunked\r\n\r\n16\r\n{}\r\n0\r\n\r\n",
+            r#"{"resourceMetrics":[]}"#
+        );
+        // A small body of a refused request: the library has taken it in with the head.
+        let refused =
+            "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789";
+        for (request, status) in [
+            (large.as_str(), "http/1.1 200"),
+            (chunked.as_str(), "http/1.1 200"),
+            (refused, "http/1.1 401"),
+            (large.as_str(), "http/1.1 200"),
+        ] {
+            let head = head_of(&mut s, request);
+            assert!(head.starts_with(status), "{head}");
+            assert!(!head.contains("connection: close"), "{head}");
+        }
+        // All four went over the one connection.
+        assert_eq!(c.get("cmqt_flush_messages_total"), 3);
     }
 
     #[test]
