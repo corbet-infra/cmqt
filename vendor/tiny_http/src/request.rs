@@ -184,6 +184,14 @@ where
         // if transfer-encoding is specified, the Content-Length
         // header must be ignored (RFC2616 #4.4)
         None
+    } else if headers
+        .iter()
+        .filter(|h| h.field.equiv("Content-Length"))
+        .count()
+        > 1
+    {
+        // PATCH (cmqt): several Content-Length headers: none is believed (see below).
+        None
     } else {
         headers
             .iter()
@@ -266,6 +274,12 @@ where
         // if a transfer-encoding was specified, then "chunked" is ALWAYS applied
         // over the message (RFC2616 #3.6)
         tracked(Box::new(FusedReader::new(Decoder::new(source_data))), None) // PATCH (cmqt)
+    } else if headers.iter().any(|h| h.field.equiv("Content-Length")) {
+        // PATCH (cmqt): a Content-Length that is not a number that fits, or more than one:
+        // where the body ends is unknown. The request gets no body and counts as never read
+        // to its end, so the connection ends after it. (Upstream took it for a request
+        // without a body and read what followed as the next request.)
+        tracked(Box::new(io::empty()), Some(usize::MAX))
     } else {
         // if we have neither a Content-Length nor a Transfer-Encoding,
         // assuming that we have no data

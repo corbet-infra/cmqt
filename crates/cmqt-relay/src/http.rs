@@ -1815,6 +1815,42 @@ mod tests {
     }
 
     #[test]
+    fn a_body_of_unknown_length_ends_the_connection_and_is_never_read_as_a_request() {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        for lengths in [
+            "Content-Length: 99999999999999999999999999\r\n",
+            "Content-Length: abc\r\n",
+            "Content-Length: -1\r\n",
+            "Content-Length: 0\r\nContent-Length: 400\r\n",
+            "Content-Length: 400\r\nContent-Length: 0\r\n",
+        ] {
+            for (line, headers, status) in [
+                ("POST /v1/metrics", String::new(), "http/1.1 401"),
+                ("GET /maintenance", String::new(), "http/1.1 200"),
+                // With a valid token: the body is taken as empty, an empty OTLP request.
+                ("POST /v1/metrics", bearer_header(), "http/1.1 200"),
+            ] {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let head = head_of(
+                    &mut s,
+                    &format!("{line} HTTP/1.1\r\nHost: x\r\n{headers}{lengths}\r\n"),
+                );
+                assert!(head.starts_with(status), "{line} {lengths:?}: {head}");
+                assert!(
+                    head.contains("\r\nconnection: close\r\n"),
+                    "{line} {lengths:?}: {head}"
+                );
+                assert_eq!(after(&mut s, &metrics_post()), "", "{line} {lengths:?}");
+            }
+        }
+        // The five authorised empty requests, and none of the fifteen that followed them.
+        assert_eq!(c.get("cmqt_flush_messages_total"), 5);
+        assert!(ask(addr, &metrics_post()).1.contains(" 200"));
+    }
+
+    #[test]
     fn a_body_read_to_its_end_keeps_the_connection() {
         let (addr, c) = intake();
         let mut s = std::net::TcpStream::connect(addr).unwrap();
