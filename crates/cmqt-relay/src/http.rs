@@ -528,12 +528,22 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
         ));
     }
     if let Some(w) = &cfg.webpush {
-        if CACHE.get().is_none() {
-            return Err(
-                "webpush needs screen_password_file (the login of its subscribe endpoint)".into(),
-            );
+        // Push is an extra: whatever is wrong with it, the relay starts and carries metrics and
+        // logs as before, with push off.
+        let started = if CACHE.get().is_none() {
+            Err("it needs screen_password_file (the login of its subscribe endpoint)".to_string())
+        } else {
+            crate::webpush::start(w, counters.clone())
+        };
+        match started {
+            Ok(push) => {
+                let _ = PUSH.set(push);
+            }
+            Err(e) => {
+                counters.add("cmqt_flush_push_config_errors_total", 1);
+                eprintln!("cmqt flush: push is OFF: {e}");
+            }
         }
-        let _ = PUSH.set(crate::webpush::start(w, counters.clone())?);
     }
     if let Some(kc) = cfg.keep.clone() {
         crate::keep::init(kc)?;
@@ -664,7 +674,7 @@ fn handle(
     tokens: &[(String, String)],
     state: &Mutex<State>,
     logs: &Mutex<LogState>,
-    c: &Counters,
+    c: &Arc<Counters>,
     focus: &crate::watch::SharedFocus,
 ) {
     let hdr = |n: &'static str| {
@@ -702,7 +712,8 @@ fn handle(
             .next()
             .is_some_and(crate::webpush::is_push_path)
     {
-        push_request(rq, push, auth.as_deref(), tokens);
+        let screen_password = CACHE.get().map(|(_, pw)| pw.as_str());
+        push_request(rq, push, auth.as_deref(), tokens, screen_password, c);
         return;
     }
     if crate::keep::enabled()
@@ -828,7 +839,12 @@ fn handle(
             }
         }
     };
-    let _ = rq.respond(tiny_http::Response::empty(status));
+    if status == 401 || status == 404 {
+        // Refused before its body was read.
+        respond_unread(rq, tiny_http::Response::empty(status), c);
+    } else {
+        let _ = rq.respond(tiny_http::Response::empty(status));
+    }
 }
 
 /// `/hist/keep` (admin login): GET lists the orders and the measured size; POST `{"prefix","end"}`
@@ -1082,15 +1098,58 @@ fn screen_ok(auth: Option<&str>, pw: &str) -> bool {
         .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()))
 }
 
+/// Answers that may wait for their client at once, each on a thread of its own (`respond_unread`).
+const UNREAD_MAX: usize = 16;
+static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Answer a request whose body was NOT read. The HTTP library reads what is left of an announced
+/// body when the request is dropped, on the thread that drops it, and it has no read timeout: a
+/// client that announces a body and never sends it would hold that thread for as long as it
+/// likes. So such a request is answered and dropped on a short-lived thread of its own, and the
+/// request thread goes on at once. Only `UNREAD_MAX` of them wait at a time; past that the
+/// answer is given here after all (counted).
+fn respond_unread<R>(rq: tiny_http::Request, response: tiny_http::Response<R>, c: &Arc<Counters>)
+where
+    R: Read + Send + 'static,
+{
+    use std::sync::atomic::Ordering;
+    if rq.body_length() == Some(0) {
+        let _ = rq.respond(response);
+        return;
+    }
+    if UNREAD.fetch_add(1, Ordering::Relaxed) >= UNREAD_MAX {
+        UNREAD.fetch_sub(1, Ordering::Relaxed);
+        c.add("cmqt_flush_http_unread_inline_total", 1);
+        let _ = rq.respond(response);
+        return;
+    }
+    let started = std::thread::Builder::new()
+        .name("unread".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = rq.respond(response);
+            UNREAD.fetch_sub(1, Ordering::Relaxed);
+        });
+    if started.is_err() {
+        // No thread: the request was dropped with the closure, which answers it with a 500 here.
+        UNREAD.fetch_sub(1, Ordering::Relaxed);
+        c.add("cmqt_flush_http_unread_inline_total", 1);
+    }
+}
+
 /// The push endpoints (`webpush::Handle::request`): `subscribe` and `test` take the screen
-/// login, `send` a device token, `vapid` nothing. A page on another origin is answered only
-/// when that origin is in `allow_origins` (CORS, preflight included).
+/// login, `send` a device token, `vapid` nothing. Who may ask is settled BEFORE any body is read,
+/// and a body is read only where one is wanted and announced as small enough. A page on another
+/// origin is answered only when that origin is in `allow_origins` (CORS, preflight included).
 fn push_request(
     mut rq: tiny_http::Request,
     push: &crate::webpush::Handle,
     auth: Option<&str>,
     tokens: &[(String, String)],
+    screen_password: Option<&str>,
+    c: &Arc<Counters>,
 ) {
+    use crate::webpush::{Body, Handle};
     let origin = rq
         .headers()
         .iter()
@@ -1100,18 +1159,24 @@ fn push_request(
     let path = rq.url().split('?').next().unwrap_or("").to_string();
     let method = rq.method().to_string();
     let preflight = method == "OPTIONS";
+    let mut read = false;
     let (status, body) = if preflight {
         (if cors.is_some() { 204 } else { 403 }, String::new())
     } else {
-        let mut b = Vec::new();
-        let limit = crate::webpush::MAX_MESSAGE as u64 + 1;
-        let _ = rq.as_reader().take(limit).read_to_end(&mut b);
-        if b.len() as u64 == limit {
-            (413, r#"{"error":"too large"}"#.to_string())
-        } else {
-            let screen = CACHE.get().is_some_and(|(_, pw)| screen_ok(auth, pw));
-            let device = authorized(auth, tokens).is_some();
-            push.request(&method, &path, screen, device, &b)
+        let screen = screen_password.is_some_and(|pw| screen_ok(auth, pw));
+        let device = authorized(auth, tokens).is_some();
+        match Handle::precheck(&method, &path, screen, device, rq.body_length()) {
+            Err(answer) => answer,
+            Ok(wanted) => {
+                let mut b = Vec::new();
+                if wanted == Body::Read {
+                    // Exactly the announced bytes, which `precheck` found small enough.
+                    let n = rq.body_length().unwrap_or(0) as u64;
+                    let _ = rq.as_reader().take(n).read_to_end(&mut b);
+                    read = true;
+                }
+                push.request(&method, &path, screen, device, &b)
+            }
         }
     };
     let mut headers = vec![
@@ -1137,7 +1202,11 @@ fn push_request(
             r = r.with_header(h);
         }
     }
-    let _ = rq.respond(r);
+    if read {
+        let _ = rq.respond(r);
+    } else {
+        respond_unread(rq, r, c);
+    }
 }
 
 /// `GET .../api/v1/messages?topic=<prefix>&start=<s>&end=<s>&limit=<n>`: the box's output history as
@@ -1480,6 +1549,70 @@ mod tests {
         assert_eq!(c.get("cmqt_flush_queue_errors_total"), 1);
         assert_eq!(c.get("cmqt_flush_internal_send_errors_total"), 1);
         assert_eq!(c.get("cmqt_flush_messages_total"), 0);
+    }
+
+    #[test]
+    fn a_refused_push_request_is_answered_without_its_body_and_frees_the_thread() {
+        use base64::Engine;
+        use std::io::Write;
+        let d = crate::webpush::tests::dir("http");
+        let (push, _rx, _c) = crate::webpush::tests::service(&d.join("s.json"));
+        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
+        let addr = server.server_addr().to_ip().unwrap();
+        let c = Counters::new(COUNTERS);
+        let tokens = vec![("box".to_string(), "0123456789abcdefTOKEN".to_string())];
+        // ONE request thread: a request that held it would starve every later one.
+        std::thread::spawn({
+            let (server, c) = (server.clone(), c.clone());
+            move || {
+                for rq in server.incoming_requests() {
+                    let auth = rq
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.equiv("Authorization"))
+                        .map(|h| h.value.as_str().to_string());
+                    push_request(rq, &push, auth.as_deref(), &tokens, Some("pw"), &c);
+                }
+            }
+        });
+        // Send a request head and nothing after it; the connection stays open with the caller.
+        let ask = |head: &str| {
+            let mut s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            s.write_all(head.as_bytes()).unwrap();
+            let (mut got, mut buf) = (Vec::new(), [0u8; 512]);
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut buf) {
+                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                    other => panic!("no answer to {head:?}: {other:?}"),
+                }
+            }
+            let status = String::from_utf8_lossy(&got)
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            (s, status)
+        };
+        // Announces a megabyte, sends none of it, has no login.
+        let (_open1, status) =
+            ask("POST /push/subscribe HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n");
+        assert!(status.contains(" 401"), "{status}");
+        let (_open2, status) = ask(
+            "POST /push/send HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong-token-wrong-token\r\nContent-Length: 2000\r\n\r\n",
+        );
+        assert!(status.contains(" 401"), "{status}");
+        // The screen login, and a length above the limit: refused by the length alone.
+        let basic = base64::engine::general_purpose::STANDARD.encode("screen:pw");
+        let (_open3, status) = ask(&format!(
+            "POST /push/subscribe HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nContent-Length: 1000000\r\n\r\n"
+        ));
+        assert!(status.contains(" 413"), "{status}");
+        // All three connections are still open and silent, and the one request thread answers.
+        let (_s, status) = ask("GET /push/vapid HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(status.contains(" 200"), "{status}");
+        assert_eq!(c.get("cmqt_flush_http_unread_inline_total"), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

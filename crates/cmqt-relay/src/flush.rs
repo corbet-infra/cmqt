@@ -266,6 +266,26 @@ pub const COUNTERS: &[(&str, &str)] = &[
         "Push messages a push service refused or that did not reach it, per subscription.",
     ),
     (
+        "cmqt_flush_push_rate_limited_total",
+        "Push messages refused with 429: more than 30 in ten minutes.",
+    ),
+    (
+        "cmqt_flush_push_config_errors_total",
+        "Starts with [webpush] configured but unusable (key, screen login); push stayed off.",
+    ),
+    (
+        "cmqt_flush_push_store_errors_total",
+        "Subscription file problems: unreadable at start, or a change that could not be made.",
+    ),
+    (
+        "cmqt_flush_push_thread_errors_total",
+        "Sends made from the dispatcher itself because no thread could be started.",
+    ),
+    (
+        "cmqt_flush_http_unread_inline_total",
+        "Refused requests answered on a request thread although their body was unread, because 16 such answers were already waiting for their clients.",
+    ),
+    (
         "cmqt_flush_push_removed_total",
         "Subscriptions removed because their push service reported them gone (404 or 410).",
     ),

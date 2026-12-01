@@ -12,6 +12,7 @@ use crate::metrics::Counters;
 use crate::probe::{self, Bounded};
 use crate::webpush_crypto::{self as crypto, Vapid};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -47,6 +48,10 @@ const TTL: &str = "86400";
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Validity of a VAPID token (a push service accepts at most 24 hours).
 const TOKEN_S: u64 = 12 * 3600;
+/// Messages accepted within `RATE_WINDOW`; a further one is refused (429). Whoever holds a token
+/// cannot keep the relay busy with TLS handshakes to the push services.
+const RATE_MAX: usize = 30;
+const RATE_WINDOW: Duration = Duration::from_secs(600);
 /// Bytes of a push service's answer read at most.
 const ANSWER_MAX: usize = 8 * 1024;
 
@@ -119,20 +124,25 @@ pub fn public_address(ip: &std::net::IpAddr) -> bool {
                 || a.is_broadcast()
                 || a.is_multicast()
                 || a.is_documentation()
-                || o[0] == 0
+                || o[0] == 0 // 0.0.0.0/8, "this network"
                 || (o[0] == 100 && o[1] & 0xc0 == 64) // 100.64.0.0/10, shared address space
-                || o[0] >= 240)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24, protocol assignments
+                || (o[0] == 198 && o[1] & 0xfe == 18) // 198.18.0.0/15, benchmarking
+                || o[0] >= 240) // 240.0.0.0/4, reserved
         }
         IpAddr::V6(a) => match a.to_ipv4_mapped() {
             Some(v4) => public_address(&IpAddr::V4(v4)),
             None => {
-                let first = a.segments()[0];
+                let s = a.segments();
                 !(a.is_loopback()
                     || a.is_unspecified()
                     || a.is_multicast()
-                    || first & 0xfe00 == 0xfc00 // fc00::/7, unique local
-                    || first & 0xffc0 == 0xfe80 // fe80::/10, link local
-                    || first & 0xfe00 == 0x0200) // 0200::/7, overlay meshes
+                    || s[0] & 0xfe00 == 0xfc00 // fc00::/7, unique local
+                    || s[0] & 0xffc0 == 0xfe80 // fe80::/10, link local
+                    || s[0] & 0xffc0 == 0xfec0 // fec0::/10, site local (deprecated)
+                    || s[0] & 0xfe00 == 0x0200 // 0200::/7, overlay meshes
+                    // 64:ff9b::/96 and 64:ff9b:1::/48, NAT64: an IPv4 address in disguise
+                    || (s[0] == 0x64 && s[1] == 0xff9b && (s[2] == 1 || s[2..6] == [0, 0, 0, 0])))
             }
         },
     }
@@ -211,6 +221,8 @@ pub enum Added {
 #[derive(Debug, PartialEq, Eq)]
 pub enum StoreError {
     Full,
+    /// The file is there but could not be read or parsed at start: it is left alone.
+    Unreadable,
     Io(String),
 }
 
@@ -218,30 +230,30 @@ pub enum StoreError {
 pub struct Store {
     path: std::path::PathBuf,
     subs: Vec<Subscription>,
+    /// Why the file could not be used. Such a store holds nothing and takes no change, so the
+    /// file (which may hold every subscription) is never written over.
+    pub unreadable: Option<String>,
 }
 
 impl Store {
-    /// Read the file. A missing one is an empty store. One that cannot be parsed is moved aside
-    /// (`<file>.corrupt`) and reported, and the store starts empty: the relay must come up.
+    /// Read the file. An absent one is an empty store. One that exists and cannot be read or
+    /// parsed makes an unreadable store: the relay comes up, push has no subscriptions, and
+    /// subscribing is refused until the file is repaired or removed and the relay restarted.
     pub fn open(path: &str) -> Store {
         let path = std::path::PathBuf::from(path);
-        let subs = match std::fs::read(&path) {
-            Err(_) => Vec::new(),
+        let (subs, unreadable) = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), None),
+            Err(e) => (Vec::new(), Some(e.to_string())),
             Ok(raw) => match serde_json::from_slice::<StoreFile>(&raw) {
-                Ok(f) => f.subscriptions,
-                Err(e) => {
-                    let aside = path.with_extension("corrupt");
-                    let _ = std::fs::rename(&path, &aside);
-                    eprintln!(
-                        "cmqt flush: push: {} is unreadable ({e}); moved to {} and starting without subscriptions",
-                        path.display(),
-                        aside.display()
-                    );
-                    Vec::new()
-                }
+                Ok(f) => (f.subscriptions, None),
+                Err(e) => (Vec::new(), Some(e.to_string())),
             },
         };
-        Store { path, subs }
+        Store {
+            path,
+            subs,
+            unreadable,
+        }
     }
 
     pub fn list(&self) -> Vec<Subscription> {
@@ -275,6 +287,9 @@ impl Store {
 
     /// Store a subscription; one with a known endpoint replaces the old entry.
     pub fn add(&mut self, s: Subscription) -> Result<Added, StoreError> {
+        if self.unreadable.is_some() {
+            return Err(StoreError::Unreadable);
+        }
         let mut subs = self.subs.clone();
         let outcome = match subs.iter().position(|x| x.endpoint == s.endpoint) {
             Some(i) => {
@@ -294,6 +309,9 @@ impl Store {
 
     /// Remove the subscription of `endpoint`; `false` when there was none.
     pub fn remove(&mut self, endpoint: &str) -> Result<bool, StoreError> {
+        if self.unreadable.is_some() {
+            return Err(StoreError::Unreadable);
+        }
         let subs: Vec<_> = self
             .subs
             .iter()
@@ -319,9 +337,18 @@ pub struct Message {
     /// Notifications with the same tag replace each other on the phone.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tag: String,
-    /// Opened by a tap: a path of the page or an https URL.
+    /// Opened by a tap: a path of the page (same origin), never another site.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
+}
+
+/// `true` for a path on the page's own origin: one leading slash (two would name another host),
+/// no backslash (browsers read it as a slash) and nothing but visible ASCII.
+fn page_path(url: &str) -> bool {
+    url.starts_with('/')
+        && !url.starts_with("//")
+        && !url.contains('\\')
+        && url.bytes().all(|b| b.is_ascii_graphic())
 }
 
 /// Parse and check a send request's body; the result is the payload to encrypt.
@@ -333,8 +360,8 @@ pub fn message_payload(body: &[u8]) -> Result<Vec<u8>, String> {
     if m.title.trim().is_empty() {
         return Err("message: title is empty".into());
     }
-    if !(m.url.is_empty() || m.url.starts_with('/') || m.url.starts_with("https://")) {
-        return Err("message: url must be a path or an https URL".into());
+    if !(m.url.is_empty() || page_path(&m.url)) {
+        return Err("message: url must be a path of the page, starting with one /".into());
     }
     let payload = serde_json::to_vec(&m).map_err(|e| e.to_string())?;
     if payload.len() > MAX_MESSAGE {
@@ -443,6 +470,8 @@ pub struct Service {
     /// Accept endpoints of any host and address (tests: the push service is on localhost).
     any_host: bool,
     allow_origins: Vec<String>,
+    /// Send on threads of their own (always, outside the test of the fallback).
+    threads: bool,
     c: Arc<Counters>,
 }
 
@@ -490,11 +519,26 @@ impl Service {
             let results: Vec<Sent> = std::thread::scope(|s| {
                 let running: Vec<_> = chunk
                     .iter()
-                    .map(|sub| s.spawn(move || self.send_one(sub, payload)))
+                    .map(|sub| {
+                        if !self.threads {
+                            return Err(std::io::Error::other("threads are off"));
+                        }
+                        std::thread::Builder::new()
+                            .name("push-send".into())
+                            .spawn_scoped(s, move || self.send_one(sub, payload))
+                    })
                     .collect();
                 running
                     .into_iter()
-                    .map(|h| h.join().unwrap_or(Sent::Failed("panic".into())))
+                    .zip(chunk)
+                    .map(|(h, sub)| match h {
+                        Ok(h) => h.join().unwrap_or(Sent::Failed("panic".into())),
+                        // No thread to be had: counted, and sent from this one instead.
+                        Err(_) => {
+                            self.c.add("cmqt_flush_push_thread_errors_total", 1);
+                            self.send_one(sub, payload)
+                        }
+                    })
                     .collect()
             });
             for (sub, r) in chunk.iter().zip(results) {
@@ -505,6 +549,7 @@ impl Service {
                     Sent::Gone => {
                         eprintln!("cmqt flush: push: subscription at {host} is gone; removed");
                         if let Err(e) = lock(&self.store).remove(&sub.endpoint) {
+                            self.c.add("cmqt_flush_push_store_errors_total", 1);
                             eprintln!("cmqt flush: push: {e:?}");
                         }
                         t.removed += 1;
@@ -527,6 +572,15 @@ impl Service {
 pub struct Handle {
     pub svc: Arc<Service>,
     tx: SyncSender<Vec<u8>>,
+    /// When the last messages were accepted, at most `RATE_MAX` of them.
+    recent: Mutex<VecDeque<Instant>>,
+}
+
+/// What `Handle::precheck` lets through: whether the request's body is to be read.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Body {
+    Read,
+    Ignore,
 }
 
 impl Handle {
@@ -536,18 +590,35 @@ impl Handle {
             Handle {
                 svc: Arc::new(svc),
                 tx,
+                recent: Mutex::default(),
             },
             rx,
         )
     }
 
-    /// Queue a payload for all subscriptions: 202, or 503 when the queue is full.
-    fn queue(&self, payload: Vec<u8>) -> (u16, String) {
+    /// Queue a payload for all subscriptions: 202; 429 beyond `RATE_MAX` messages in
+    /// `RATE_WINDOW`; 503 when the queue is full.
+    fn queue(&self, payload: Vec<u8>, now: Instant) -> (u16, String) {
         let n = lock(&self.svc.store).len();
+        let mut recent = lock(&self.recent);
+        while recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= RATE_WINDOW)
+        {
+            recent.pop_front();
+        }
+        if recent.len() >= RATE_MAX {
+            self.svc.c.add("cmqt_flush_push_rate_limited_total", 1);
+            return (
+                429,
+                r#"{"error":"too many messages in ten minutes"}"#.into(),
+            );
+        }
         if self.tx.try_send(payload).is_err() {
             self.svc.c.add("cmqt_flush_push_dropped_total", 1);
             return (503, r#"{"error":"too many messages waiting"}"#.into());
         }
+        recent.push_back(now);
         self.svc.c.add("cmqt_flush_push_requests_total", 1);
         (
             202,
@@ -555,10 +626,56 @@ impl Handle {
         )
     }
 
+    /// What can be said about a request before any of its body is read: whether it is
+    /// authorised, and whether the body it announces (`length`, its Content-Length) is wanted
+    /// and small enough. `Err` is the answer to give without reading anything.
+    pub fn precheck(
+        method: &str,
+        path: &str,
+        screen: bool,
+        device: bool,
+        length: Option<usize>,
+    ) -> Result<Body, (u16, String)> {
+        let error = |code: u16, e: &str| Err((code, serde_json::json!({"error": e}).to_string()));
+        let what = path.rsplit_once("/push/").map_or("", |x| x.1);
+        let (authorised, body) = match (method, what) {
+            ("GET", "vapid") => (true, Body::Ignore),
+            ("POST" | "DELETE", "subscribe") => (screen, Body::Read),
+            ("POST", "send") => (device, Body::Read),
+            ("POST", "test") => (screen, Body::Ignore),
+            (_, "vapid" | "subscribe" | "send" | "test") => return error(405, "method"),
+            _ => return error(404, "not found"),
+        };
+        if !authorised {
+            return error(401, "unauthorized");
+        }
+        if body == Body::Read {
+            match length {
+                None => return error(411, "Content-Length is required"),
+                Some(n) if n > MAX_MESSAGE => return error(413, "too large"),
+                Some(_) => {}
+            }
+        }
+        Ok(body)
+    }
+
     /// Answer a request to one of the push endpoints: status and JSON body. `screen` and `device`
     /// say whether the request carried the screen login or a device token.
     pub fn request(
         &self,
+        method: &str,
+        path: &str,
+        screen: bool,
+        device: bool,
+        body: &[u8],
+    ) -> (u16, String) {
+        self.request_at(Instant::now(), method, path, screen, device, body)
+    }
+
+    /// `request` with the clock given.
+    pub fn request_at(
+        &self,
+        now: Instant,
         method: &str,
         path: &str,
         screen: bool,
@@ -591,8 +708,9 @@ impl Handle {
                         409,
                         &format!("{MAX_SUBSCRIPTIONS} subscriptions are stored; remove one first"),
                     ),
-                    Err(StoreError::Io(e)) => {
-                        eprintln!("cmqt flush: push: {e}");
+                    Err(e) => {
+                        svc.c.add("cmqt_flush_push_store_errors_total", 1);
+                        eprintln!("cmqt flush: push: subscription not stored: {e:?}");
                         error(500, "the subscription could not be stored")
                     }
                 }
@@ -609,18 +727,19 @@ impl Handle {
                 match lock(&svc.store).remove(&w.endpoint) {
                     Ok(removed) => (200, serde_json::json!({"removed": removed}).to_string()),
                     Err(e) => {
-                        eprintln!("cmqt flush: push: {e:?}");
+                        svc.c.add("cmqt_flush_push_store_errors_total", 1);
+                        eprintln!("cmqt flush: push: subscription not removed: {e:?}");
                         error(500, "the subscription could not be removed")
                     }
                 }
             }
             ("POST", "send") if !device => unauthorized(),
             ("POST", "send") => match message_payload(body) {
-                Ok(p) => self.queue(p),
+                Ok(p) => self.queue(p, now),
                 Err(e) => error(400, &e),
             },
             ("POST", "test") if !screen => unauthorized(),
-            ("POST", "test") => self.queue(test_payload()),
+            ("POST", "test") => self.queue(test_payload(), now),
             (_, "vapid" | "subscribe" | "send" | "test") => error(405, "method"),
             _ => error(404, "not found"),
         }
@@ -656,6 +775,7 @@ pub fn start(cfg: &Config, c: Arc<Counters>) -> Result<Handle, String> {
         tls: probe::tls_config()?,
         any_host: false,
         allow_origins: cfg.allow_origins.clone(),
+        threads: true,
         c,
     });
     let svc = handle.svc.clone();
@@ -663,20 +783,35 @@ pub fn start(cfg: &Config, c: Arc<Counters>) -> Result<Handle, String> {
         .name("push".into())
         .spawn(move || {
             for payload in rx {
-                svc.deliver(&payload);
+                // Whatever goes wrong with one message, the next one is still sent.
+                let sent = std::panic::AssertUnwindSafe(|| svc.deliver(&payload));
+                if std::panic::catch_unwind(sent).is_err() {
+                    svc.c.add("cmqt_flush_push_failed_total", 1);
+                }
             }
         })
-        .map_err(|e| e.to_string())?;
-    eprintln!(
-        "cmqt flush: push: {} subscriptions from {}",
-        lock(&handle.svc.store).len(),
-        cfg.subscriptions_file
-    );
+        .map_err(|e| format!("push dispatcher thread: {e}"))?;
+    let store = lock(&handle.svc.store);
+    match &store.unreadable {
+        Some(e) => {
+            handle.svc.c.add("cmqt_flush_push_store_errors_total", 1);
+            eprintln!(
+                "cmqt flush: push: {} cannot be used ({e}); it is left as it is, there are no subscriptions and none can be added until it is repaired or removed",
+                cfg.subscriptions_file
+            );
+        }
+        None => eprintln!(
+            "cmqt flush: push: {} subscriptions from {}",
+            store.len(),
+            cfg.subscriptions_file
+        ),
+    }
+    drop(store);
     Ok(handle)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::probe::tests::{cert, identity, trusting};
     use crate::webpush_crypto::tests::{decrypt, ua_keys};
@@ -684,7 +819,7 @@ mod tests {
     use std::net::TcpListener;
 
     /// A scratch directory of this test.
-    fn dir(name: &str) -> std::path::PathBuf {
+    pub(crate) fn dir(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!("cmqt-push-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
@@ -755,7 +890,7 @@ mod tests {
         Vapid::from_bytes(&ua_keys().0).unwrap()
     }
 
-    fn service(file: &std::path::Path) -> (Handle, Receiver<Vec<u8>>, Arc<Counters>) {
+    pub(crate) fn service(file: &std::path::Path) -> (Handle, Receiver<Vec<u8>>, Arc<Counters>) {
         let c = Counters::new(crate::flush::COUNTERS);
         let (h, rx) = Handle::new(Service {
             vapid: vapid(),
@@ -764,6 +899,7 @@ mod tests {
             tls: trusting(),
             any_host: true,
             allow_origins: vec!["https://status.example.org".into()],
+            threads: true,
             c: c.clone(),
         });
         (h, rx, c)
@@ -858,27 +994,94 @@ mod tests {
         ] {
             assert!(public_address(&ip.parse().unwrap()), "{ip}");
         }
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.42.6",
-            "169.254.169.254",
-            "100.64.42.6",
-            "0.0.0.0",
-            "224.0.0.1",
-            "255.255.255.255",
-            "240.0.0.1",
-            "::1",
-            "::",
-            "fe80::1",
-            "fd00::1",
-            "ff02::1",
-            "200:1234::1",
-            "::ffff:127.0.0.1",
-            "::ffff:192.168.1.1",
+    }
+
+    #[test]
+    fn every_non_public_range_is_refused() {
+        // (range, an address inside it, the addresses just outside it that are public).
+        for (range, inside, outside) in [
+            ("0.0.0.0/8", "0.1.2.3", vec!["1.0.0.1"]),
+            (
+                "10.0.0.0/8",
+                "10.255.0.1",
+                vec!["9.255.255.255", "11.0.0.0"],
+            ),
+            (
+                "100.64.0.0/10",
+                "100.127.255.254",
+                vec!["100.63.255.255", "100.128.0.0"],
+            ),
+            (
+                "127.0.0.0/8",
+                "127.8.8.8",
+                vec!["126.255.255.255", "128.0.0.0"],
+            ),
+            (
+                "169.254.0.0/16",
+                "169.254.169.254",
+                vec!["169.253.255.255", "169.255.0.0"],
+            ),
+            (
+                "172.16.0.0/12",
+                "172.31.255.255",
+                vec!["172.15.255.255", "172.32.0.0"],
+            ),
+            (
+                "192.0.0.0/24",
+                "192.0.0.170",
+                vec!["191.255.255.255", "192.0.1.0"],
+            ),
+            ("192.0.2.0/24", "192.0.2.9", vec!["192.0.3.0"]),
+            (
+                "192.168.0.0/16",
+                "192.168.42.6",
+                vec!["192.167.255.255", "192.169.0.0"],
+            ),
+            (
+                "198.18.0.0/15",
+                "198.19.255.255",
+                vec!["198.17.255.255", "198.20.0.0"],
+            ),
+            (
+                "198.51.100.0/24",
+                "198.51.100.7",
+                vec!["198.51.99.255", "198.51.101.0"],
+            ),
+            (
+                "203.0.113.0/24",
+                "203.0.113.7",
+                vec!["203.0.112.255", "203.0.114.0"],
+            ),
+            ("224.0.0.0/4", "239.255.255.250", vec!["223.255.255.255"]),
+            ("240.0.0.0/4", "240.0.0.1", vec![]),
+            ("255.255.255.255", "255.255.255.255", vec![]),
+            ("::", "::", vec![]),
+            ("::1", "::1", vec![]),
+            (
+                "::ffff:0:0/96 of a private address",
+                "::ffff:192.168.1.1",
+                vec!["::ffff:8.8.8.8"],
+            ),
+            ("::ffff:0:0/96 of loopback", "::ffff:127.0.0.1", vec![]),
+            (
+                "64:ff9b::/96",
+                "64:ff9b::c0a8:101",
+                vec!["64:ff9a:ffff::1", "64:ff9b:0:1::1"],
+            ),
+            ("64:ff9b:1::/48", "64:ff9b:1:abcd::1", vec!["64:ff9b:2::1"]),
+            ("200::/7", "201:1234::1", vec!["400::1"]),
+            ("fc00::/7", "fd12:3456::1", vec!["fbff::1"]),
+            ("fe80::/10", "febf::1", vec![]),
+            ("fec0::/10", "feff::1", vec![]),
+            ("ff00::/8", "ff02::1", vec![]),
         ] {
-            assert!(!public_address(&ip.parse().unwrap()), "{ip}");
+            assert!(
+                !public_address(&inside.parse().unwrap()),
+                "{range}: {inside}"
+            );
+            for ip in outside {
+                assert!(public_address(&ip.parse().unwrap()), "beside {range}: {ip}");
+            }
         }
     }
 
@@ -984,18 +1187,183 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_store_file_is_moved_aside() {
-        let d = dir("corrupt");
+    fn an_unreadable_store_file_is_left_alone_and_takes_no_change() {
+        let d = dir("unreadable");
         let file = d.join("subscriptions.json");
-        std::fs::write(&file, b"{ not json").unwrap();
-        let s = Store::open(file.to_str().unwrap());
-        assert_eq!(s.len(), 0);
-        assert!(!file.exists());
+        // Absent: an empty store that can be written.
+        assert!(Store::open(file.to_str().unwrap()).unreadable.is_none());
+        // Present and not parseable (a half-written or hand-edited file).
+        std::fs::write(&file, b"{ \"subscriptions\": [ {").unwrap();
+        let (h, _rx, c) = service(&file);
+        assert!(lock(&h.svc.store).unreadable.is_some());
+        assert_eq!(lock(&h.svc.store).len(), 0);
+        let (json, _, _) = subscription("https://localhost:1/s");
+        let (code, body) = h.request("POST", "/push/subscribe", true, false, json.as_bytes());
+        assert_eq!((code, body.contains("could not be stored")), (500, true));
         assert_eq!(
-            std::fs::read(d.join("subscriptions.corrupt")).unwrap(),
-            b"{ not json"
+            h.request("DELETE", "/push/subscribe", true, false, json.as_bytes())
+                .0,
+            500
         );
+        assert_eq!(c.get("cmqt_flush_push_store_errors_total"), 2);
+        // Sending finds nobody, and nothing was written over.
+        assert_eq!(h.svc.deliver(br#"{"title":"x"}"#), Tally::default());
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ \"subscriptions\": [ {");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        // Present and not readable at all (a directory in its place).
+        let other = d.join("as-directory.json");
+        std::fs::create_dir(&other).unwrap();
+        let mut s = Store::open(other.to_str().unwrap());
+        assert!(s.unreadable.is_some());
+        assert_eq!(s.remove("x"), Err(StoreError::Unreadable));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn without_a_thread_a_message_is_sent_from_the_dispatcher_itself() {
+        let d = dir("nothread");
+        let c = Counters::new(crate::flush::COUNTERS);
+        let (h, _rx) = Handle::new(Service {
+            vapid: vapid(),
+            subject: "mailto:ops@example.org".into(),
+            store: Mutex::new(Store::open(d.join("s.json").to_str().unwrap())),
+            tls: trusting(),
+            any_host: true,
+            allow_origins: Vec::new(),
+            threads: false,
+            c: c.clone(),
+        });
+        let (port, received) = push_service_at("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n");
+        for n in 0..3 {
+            let (json, _, _) = subscription(&format!("https://localhost:{port}/s{n}"));
+            assert_eq!(
+                h.request("POST", "/push/subscribe", true, false, json.as_bytes())
+                    .0,
+                201
+            );
+        }
+        assert_eq!(
+            h.svc.deliver(br#"{"title":"x"}"#),
+            Tally {
+                sent: 3,
+                failed: 0,
+                removed: 0
+            }
+        );
+        assert_eq!(c.get("cmqt_flush_push_thread_errors_total"), 3);
+        assert_eq!(received.try_iter().count(), 3);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn who_may_ask_is_settled_before_any_body_is_read() {
+        let check = |m: &str, p: &str, screen: bool, device: bool, len: Option<usize>| {
+            Handle::precheck(m, p, screen, device, len).map_err(|e| e.0)
+        };
+        // Not authorised: refused whatever the body announces, also a huge or missing length.
+        for len in [Some(0), Some(100), Some(1 << 30), None] {
+            assert_eq!(check("POST", "/push/subscribe", false, true, len), Err(401));
+            assert_eq!(
+                check("DELETE", "/push/subscribe", false, true, len),
+                Err(401)
+            );
+            assert_eq!(check("POST", "/push/send", true, false, len), Err(401));
+            assert_eq!(check("POST", "/push/test", false, true, len), Err(401));
+        }
+        // Authorised: a body is read only where one is wanted, and only an announced small one.
+        assert_eq!(
+            check("POST", "/push/subscribe", true, false, Some(400)),
+            Ok(Body::Read)
+        );
+        assert_eq!(
+            check("DELETE", "/push/subscribe", true, false, Some(80)),
+            Ok(Body::Read)
+        );
+        assert_eq!(
+            check("POST", "/push/send", false, true, Some(MAX_MESSAGE)),
+            Ok(Body::Read)
+        );
+        assert_eq!(
+            check("POST", "/push/send", false, true, Some(MAX_MESSAGE + 1)),
+            Err(413)
+        );
+        assert_eq!(
+            check("POST", "/push/subscribe", true, false, Some(1 << 30)),
+            Err(413)
+        );
+        assert_eq!(check("POST", "/push/send", false, true, None), Err(411));
+        // No body is read for these, whatever is announced.
+        for len in [Some(0), Some(1 << 30), None] {
+            assert_eq!(
+                check("GET", "/push/vapid", false, false, len),
+                Ok(Body::Ignore)
+            );
+            assert_eq!(
+                check("POST", "/push/test", true, false, len),
+                Ok(Body::Ignore)
+            );
+        }
+        assert_eq!(check("PUT", "/push/send", true, true, Some(1)), Err(405));
+        assert_eq!(check("GET", "/push/other", true, true, Some(1)), Err(404));
+    }
+
+    #[test]
+    fn at_most_thirty_messages_in_ten_minutes() {
+        let d = dir("rate");
+        let (h, rx, c) = service(&d.join("s.json"));
+        let t0 = Instant::now();
+        let send = |after: Duration| {
+            let r = h.request_at(
+                t0 + after,
+                "POST",
+                "/push/send",
+                false,
+                true,
+                br#"{"title":"x"}"#,
+            );
+            let _ = rx.try_recv(); // the dispatcher of this test: keep the queue empty
+            r.0
+        };
+        for i in 0..RATE_MAX {
+            assert_eq!(send(Duration::from_secs(i as u64)), 202, "message {i}");
+        }
+        // The 31st, and the test message too: one budget for everything that is sent.
+        assert_eq!(send(Duration::from_secs(60)), 429);
+        assert_eq!(
+            h.request_at(
+                t0 + Duration::from_secs(61),
+                "POST",
+                "/push/test",
+                true,
+                false,
+                b""
+            )
+            .0,
+            429
+        );
+        assert_eq!(c.get("cmqt_flush_push_rate_limited_total"), 2);
+        assert_eq!(c.get("cmqt_flush_push_requests_total"), RATE_MAX as u64);
+        // Ten minutes after the first one there is room for one again, and only one.
+        assert_eq!(send(RATE_WINDOW - Duration::from_secs(1)), 429);
+        assert_eq!(send(RATE_WINDOW), 202);
+        assert_eq!(send(RATE_WINDOW), 429);
+        // A refused message does not use up the budget: an invalid one neither.
+        assert_eq!(
+            h.request_at(
+                t0 + RATE_WINDOW * 3,
+                "POST",
+                "/push/send",
+                false,
+                true,
+                b"{}"
+            )
+            .0,
+            400
+        );
+        for i in 0..RATE_MAX {
+            assert_eq!(send(RATE_WINDOW * 3 + Duration::from_secs(i as u64)), 202);
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1191,10 +1559,21 @@ mod tests {
             br#"{"title":" "}"#,
             br#"{"title":"x","url":"javascript:alert(1)"}"#,
             br#"{"title":"x","url":"http://plain.example"}"#,
+            br#"{"title":"x","url":"https://other.example/x"}"#,
+            br#"{"title":"x","url":"//other.example/x"}"#,
+            br#"{"title":"x","url":"/\\other.example/x"}"#,
+            br#"{"title":"x","url":"/a b"}"#,
+            br#"{"title":"x","url":"srv"}"#,
             br#"{"title":"x","sound":"loud"}"#,
             b"not json",
         ] {
             assert_eq!(status("POST", "/push/send", false, true, bad), 400);
+        }
+        for good in [
+            &br#"{"title":"x","url":"/"}"#[..],
+            br#"{"title":"x","url":"/srv?tab=disk#top"}"#,
+        ] {
+            assert!(message_payload(good).is_ok());
         }
         let long = format!(r#"{{"title":"{}"}}"#, "x".repeat(MAX_MESSAGE));
         assert_eq!(
