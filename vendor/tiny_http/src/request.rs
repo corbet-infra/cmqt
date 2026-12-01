@@ -74,6 +74,10 @@ pub struct Request {
 
     // If Some, a message must be sent after responding
     notify_when_responded: Option<Sender<()>>,
+
+    // PATCH (cmqt): tells how many bytes of the body were left unread when the
+    // body reader was dropped; taken over by the connection (see `EqualReader`).
+    unread_body: Option<std::sync::mpsc::Receiver<usize>>,
 }
 
 struct NotifyOnDrop<R> {
@@ -185,6 +189,7 @@ where
 
     // we wrap `source_data` around a reading whose nature depends on the transfer-encoding and
     // content-length headers
+    let mut unread_body = None; // PATCH (cmqt)
     let reader = if connection_upgrade {
         // if we have a `Connection: upgrade`, always keeping the whole reader
         Box::new(source_data) as Box<dyn Read + Send + 'static>
@@ -212,7 +217,8 @@ where
 
             Box::new(Cursor::new(buffer)) as Box<dyn Read + Send + 'static>
         } else {
-            let (data_reader, _) = EqualReader::new(source_data, content_length); // TODO:
+            let (data_reader, left) = EqualReader::new(source_data, content_length);
+            unread_body = Some(left); // PATCH (cmqt)
             Box::new(FusedReader::new(data_reader)) as Box<dyn Read + Send + 'static>
         }
     } else if transfer_encoding.is_some() {
@@ -238,10 +244,16 @@ where
         body_length: content_length,
         must_send_continue: expects_continue,
         notify_when_responded: None,
+        unread_body, // PATCH (cmqt)
     })
 }
 
 impl Request {
+    /// PATCH (cmqt): hands the unread-body channel to the connection.
+    pub(crate) fn take_unread_body(&mut self) -> Option<std::sync::mpsc::Receiver<usize>> {
+        self.unread_body.take()
+    }
+
     /// Returns true if the request was made through HTTPS.
     #[inline]
     pub fn secure(&self) -> bool {

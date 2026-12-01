@@ -34,7 +34,14 @@ pub struct ClientConnection {
 
     // true if the connection goes through SSL
     secure: bool,
+
+    // PATCH (cmqt): the previous request's channel for its unread body bytes
+    unread_body: Option<std::sync::mpsc::Receiver<usize>>,
 }
+
+/// PATCH (cmqt): most bytes of an unread request body that are skipped to keep the
+/// connection for a next request; with more left the connection is closed instead.
+const UNREAD_MAX: usize = 64 * 1024;
 
 /// Error that can happen when reading a request.
 #[derive(Debug)]
@@ -65,7 +72,26 @@ impl ClientConnection {
             next_header_source: first_header,
             no_more_requests: false,
             secure,
+            unread_body: None, // PATCH (cmqt)
         }
+    }
+
+    /// PATCH (cmqt): skips `left` unread bytes of the previous request's body, on this
+    /// connection's own thread, in small pieces. `false`: too many, or the client does
+    /// not send them (EOF, error, read timeout); the connection must then be closed.
+    fn skip_unread(&mut self, mut left: usize) -> bool {
+        if left > UNREAD_MAX {
+            return false;
+        }
+        let mut buf = [0u8; 4096];
+        while left > 0 {
+            let n = buf.len().min(left);
+            match self.next_header_source.read(&mut buf[..n]) {
+                Ok(0) | Err(_) => return false,
+                Ok(read) => left -= read,
+            }
+        }
+        true
     }
 
     /// true if the connection is HTTPS
@@ -144,7 +170,7 @@ impl ClientConnection {
         std::mem::swap(&mut self.next_header_source, &mut data_source);
 
         // building the next reader
-        let request = crate::request::new_request(
+        let mut request = crate::request::new_request(
             self.secure,
             method,
             path,
@@ -163,6 +189,7 @@ impl ClientConnection {
                 }
             }
         })?;
+        self.unread_body = request.take_unread_body(); // PATCH (cmqt)
 
         // return the request
         Ok(request)
@@ -184,6 +211,14 @@ impl Iterator for ClientConnection {
         }
 
         loop {
+            // PATCH (cmqt): wait until the previous request's body reader is gone; what it
+            // left unread is skipped here, or the connection ends (never parsed as a request).
+            if let Some(left) = self.unread_body.take().and_then(|rx| rx.recv().ok()) {
+                if !self.skip_unread(left) {
+                    return None;
+                }
+            }
+
             let rq = match self.read() {
                 Err(ReadError::WrongRequestLine) => {
                     let writer = self.sink.next().unwrap();

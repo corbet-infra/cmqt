@@ -162,6 +162,9 @@ impl From<Request> for Message {
 // this trait is to make sure that Server implements Share and Send
 #[doc(hidden)]
 trait MustBeShareDummy: Sync + Send {}
+
+/// PATCH (cmqt): the read timeout and the write timeout of every accepted connection.
+const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 #[doc(hidden)]
 impl MustBeShareDummy for Server {}
 
@@ -293,6 +296,11 @@ impl Server {
             while !inside_close_trigger.load(Relaxed) {
                 let new_client = match server.accept() {
                     Ok((sock, _)) => {
+                        // PATCH (cmqt): upstream sets no timeout, so a silent client held a
+                        // thread for ever: in a request line, in a body, or by not reading.
+                        if sock.set_timeouts(IO_TIMEOUT).is_err() {
+                            continue;
+                        }
                         use util::RefinedTcpStream;
                         let (read_closable, write_closable) = match ssl {
                             None => RefinedTcpStream::new(sock),

@@ -78,6 +78,16 @@ impl std::io::Write for Connection {
     }
 }
 impl Connection {
+    /// PATCH (cmqt): a read and a write timeout for this connection (both halves of a
+    /// cloned socket share them).
+    pub(crate) fn set_timeouts(&self, t: std::time::Duration) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(Some(t)).and(s.set_write_timeout(Some(t))),
+            #[cfg(unix)]
+            Self::Unix(s) => s.set_read_timeout(Some(t)).and(s.set_write_timeout(Some(t))),
+        }
+    }
+
     /// Gets the peer's address. Some for TCP, None for Unix sockets.
     pub(crate) fn peer_addr(&mut self) -> std::io::Result<Option<SocketAddr>> {
         match self {

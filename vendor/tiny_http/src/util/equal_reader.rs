@@ -5,23 +5,28 @@ use std::sync::mpsc::{Receiver, Sender};
 
 /// A `Reader` that reads exactly the number of bytes from a sub-reader.
 ///
-/// If the limit is reached, it returns EOF. If the limit is not reached
-/// when the destructor is called, the remaining bytes will be read and
-/// thrown away.
+/// If the limit is reached, it returns EOF.
+///
+/// PATCH (cmqt): if the limit is not reached when the destructor is called, the
+/// number of bytes left is sent through the channel and NOTHING is read here.
+/// Upstream read them here, on the thread that drops the request, into a buffer of
+/// the whole announced length: a client that never sent its body held that thread
+/// for ever, and an absurd Content-Length was allocated in one piece. The
+/// connection's own thread now skips them (`ClientConnection::skip_unread`).
 pub struct EqualReader<R>
 where
     R: Read,
 {
     reader: R,
     size: usize,
-    last_read_signal: Sender<IoResult<()>>,
+    last_read_signal: Sender<usize>,
 }
 
 impl<R> EqualReader<R>
 where
     R: Read,
 {
-    pub fn new(reader: R, size: usize) -> (EqualReader<R>, Receiver<IoResult<()>>) {
+    pub fn new(reader: R, size: usize) -> (EqualReader<R>, Receiver<usize>) {
         let (tx, rx) = channel();
 
         let r = EqualReader {
@@ -64,24 +69,9 @@ where
     R: Read,
 {
     fn drop(&mut self) {
-        let mut remaining_to_read = self.size;
-
-        while remaining_to_read > 0 {
-            let mut buf = vec![0; remaining_to_read];
-
-            match self.reader.read(&mut buf) {
-                Err(e) => {
-                    self.last_read_signal.send(Err(e)).ok();
-                    break;
-                }
-                Ok(0) => {
-                    self.last_read_signal.send(Ok(())).ok();
-                    break;
-                }
-                Ok(other) => {
-                    remaining_to_read -= other;
-                }
-            }
+        // PATCH (cmqt): report what is left instead of reading it here (see above).
+        if self.size > 0 {
+            self.last_read_signal.send(self.size).ok();
         }
     }
 }
@@ -117,15 +107,18 @@ mod tests {
         let mut org_reader = Cursor::new("hello world".to_string().into_bytes());
 
         {
-            let (mut equal_reader, _) = EqualReader::new(org_reader.by_ref(), 5);
+            // PATCH (cmqt): the rest is reported, not read.
+            let (mut equal_reader, left) = EqualReader::new(org_reader.by_ref(), 5);
 
             let mut vec = [0];
             equal_reader.read_exact(&mut vec).unwrap();
             assert_eq!(vec[0], b'h');
+            drop(equal_reader);
+            assert_eq!(left.recv(), Ok(4));
         }
 
         let mut string = String::new();
         org_reader.read_to_string(&mut string).unwrap();
-        assert_eq!(string, " world");
+        assert_eq!(string, "ello world");
     }
 }
