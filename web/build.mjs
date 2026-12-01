@@ -15,6 +15,8 @@ await build({
   target: "es2022",
   platform: "browser",
   outfile: "dist/app.js",
+  // Where the page finds the relay's /push endpoints: its own origin, unless the build says otherwise.
+  define: { __PUSH_BASE__: JSON.stringify(process.env.CMQT_PUSH_BASE ?? "") },
   legalComments: "none",
 });
 for (const f of ["index.html", "style.css", "manifest.webmanifest", "sw.js"]) copyFileSync(f, `dist/${f}`);

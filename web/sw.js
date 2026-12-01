@@ -29,7 +29,15 @@ self.addEventListener("push", (e) => {
 
 self.addEventListener("notificationclick", (e) => {
   e.notification.close();
-  const url = new URL((e.notification.data && e.notification.data.url) || "/", self.location.origin).href;
+  // Only a page of this origin is ever opened: whatever the message says is resolved against the
+  // origin and dropped for the start page when it points anywhere else.
+  let url = `${self.location.origin}/`;
+  try {
+    const wanted = new URL((e.notification.data && e.notification.data.url) || "/", self.location.origin);
+    if (wanted.origin === self.location.origin) url = wanted.href;
+  } catch {
+    // Not a URL: the start page.
+  }
   e.waitUntil(
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((open) => {
       for (const c of open) {

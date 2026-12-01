@@ -39,9 +39,11 @@ const host: HostInfo | null =
 // decides the service (https for the page, wss for the data, infra charter D87), so no provider host name and no path appear.
 const brokerUrl = q.get("broker") ?? `wss://${location.host}`;
 const tree = host?.tld === "ch" ? "public" : "internal";
-// The relay's push endpoints are reached under the page's own origin (/push/...). A deployment that serves them elsewhere
-// names that address in <meta name="push-base" content="https://...">; ?push= stands in for local work.
-const pushBase = (q.get("push") ?? document.querySelector<HTMLMetaElement>('meta[name="push-base"]')?.content ?? "").replace(/\/+$/, "");
+// The relay's push endpoints are reached under the page's own origin (/push/...). Nothing a link or the page's content
+// says can change that: the screen password and the subscription go there. Only the build can name another address
+// (CMQT_PUSH_BASE, for development; see build.mjs).
+declare const __PUSH_BASE__: string;
+const pushBase = __PUSH_BASE__.replace(/\/+$/, "");
 
 // The public tree is anonymous. The internal tree needs the screen login,
 // asked once per browser session and never put in the URL or the page.
