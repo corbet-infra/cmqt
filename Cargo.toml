@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/cmqt", "crates/cmqt-server", "crates/cmqt-relay"]
+# Vendored third-party code, built as it is: not a member (see vendor/tiny_http/VENDORED.md).
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,3 +12,8 @@ repository = "https://github.com/corbet-libre/cmqt"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# tiny_http 0.12.0 with read and write timeouts and a bounded, off-thread drain of unread request
+# bodies: upstream has neither. The patch is listed in vendor/tiny_http/VENDORED.md.
+[patch.crates-io]
+tiny_http = { path = "vendor/tiny_http" }
