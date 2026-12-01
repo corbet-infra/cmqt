@@ -27,7 +27,7 @@ push is off, the reason is logged once and `cmqt_flush_push_config_errors_total`
 | Key | A P-256 private key: PEM (PKCS#8 `PRIVATE KEY` or SEC1 `EC PRIVATE KEY`), the raw 32-byte scalar, or that scalar as base64url text. `openssl ecparam -name prime256v1 -genkey -noout -out vapid.key` makes one. The browsers bind a subscription to the public key: a new key means subscribing again. |
 | Subscriptions | At most 16, one per endpoint (a known endpoint replaces its entry). The file is JSON, mode 0600 (an endpoint URL is a capability), written to a temporary file and renamed over the old one. An absent file is an empty list. A file that is there and cannot be read or parsed is left exactly as it is: push then has no subscriptions, subscribing and unsubscribing answer 500 (`cmqt_flush_push_store_errors_total`), and nothing is written until the file is repaired or removed and the relay restarted. |
 | Endpoint hosts | Any public https host name is accepted (browsers change their push hosts; Chrome's is `jmt17.google.com` today, `fcm.googleapis.com` before). Address literals and local names are refused, and a message is only ever sent to a public address, so a subscription cannot make the relay post into a private network: loopback, private, link-local, shared (100.64/10), 192.0.0.0/24, benchmarking (198.18/15), documentation, 0/8, 240/4, multicast, and for IPv6 also unique and site local, the overlay range 200::/7 and NAT64 (64:ff9b::/96, 64:ff9b:1::/48; a relay on an IPv6-only network with DNS64 could therefore not reach an IPv4-only push service). |
-| Sending | A request only queues the message (at most 16 waiting, then 503; at most 30 accepted in any ten minutes, send and test together, then 429). One dispatcher thread sends it to every subscription on threads of their own, at most 4 at once, each one HTTPS request by hand like the outside probes (rustls, webpki roots, 10 s as a whole). No request thread, drain or the tokio worker waits for it. When no thread can be started the dispatcher sends that message itself (`cmqt_flush_push_thread_errors_total`). |
+| Sending | A request only queues the message (at most 16 waiting, then 503). Each credential, that is each device token and the screen login, may have 30 messages accepted in any ten minutes; its 31st gets 429 (`cmqt_flush_push_rate_limited_total`), and nobody else's are affected. One dispatcher thread sends it to every subscription on threads of their own, at most 4 at once, each one HTTPS request by hand like the outside probes (rustls, webpki roots, 10 s as a whole). No request thread, drain or the tokio worker waits for it. When no thread can be started the dispatcher sends that message itself (`cmqt_flush_push_thread_errors_total`). |
 | Request | `POST <endpoint>` over HTTP/1.1 with `Authorization: vapid t=<JWT>, k=<public key>`, `Content-Encoding: aes128gcm`, `TTL: 86400`, `Urgency: high`. The JWT is ES256 with `aud` the endpoint's origin, `sub` the configured subject and `exp` 12 hours ahead. |
 | Result | 2xx: sent. 404 or 410: the subscription is gone and is removed from the file. Anything else: failed, logged with the status and what the push service said (only the endpoint's host is logged). Nothing is retried; the push service keeps a message for an offline phone for the TTL. |
 | Payload | The message JSON (`title`, `body`, `tag`, `url`), at most 3 KiB; with the 86-byte header and the tag it stays below the 4096 bytes push services take. A new sender key and salt for every message and subscription. |
@@ -39,7 +39,7 @@ Endpoints (paths end in these, a prefix in front is fine):
 | `GET /push/vapid` | nothing (it is public) | `{"publicKey":"<base64url>"}` |
 | `POST /push/subscribe`, body a browser's `PushSubscription` JSON | HTTP Basic, user `screen` | 201 stored, 200 replaced, 400 invalid, 409 when 16 are stored |
 | `DELETE /push/subscribe`, body `{"endpoint":"..."}` | HTTP Basic, user `screen` | `{"removed":true}` or `false` |
-| `POST /push/send`, body `{"title":..,"body":..,"tag":..,"url":..}` | a device bearer token of the tokens file | 202 `{"status":"queued","subscriptions":n}`, 400 invalid, 429 above 30 in ten minutes, 503 queue full |
+| `POST /push/send`, body `{"title":..,"body":..,"tag":..,"url":..}` | a device bearer token of the tokens file | 202 `{"status":"queued","subscriptions":n}`, 400 invalid, 429 above 30 in ten minutes for this token, 503 queue full |
 | `POST /push/test` | HTTP Basic, user `screen` | as `send`, with a fixed test message |
 
 `title` is required; `tag` makes a later notification replace an earlier one with the same tag;
@@ -50,21 +50,20 @@ refused.
 
 Who may ask is settled before any body is read. A request that is not authorised gets its 401 at
 once. A body is read only for `subscribe` and `send`, only with a `Content-Length` (411 without)
-and only up to 3 KiB (413 above, by the announced length alone). The HTTP library reads the rest
-of an announced body when it lets go of a request and has no read timeout. So EVERY answer of the
-relay's HTTP side to a request that announced a body is given on a short-lived thread of its own
-(at most 16 at a time; `cmqt_flush_http_answer_threads_total`), on every path and for every
-status: push, maintenance, keep, history, discovery, and the 401, 404, 400 and 503 of the metrics
-and log intake. A client that announces a body and sends none cannot hold a request thread. The
-one exception is the 200 of the metrics and log intake, whose body was read to its end: it is
-answered where it always was.
+and only up to 3 KiB (413 above, by the announced length alone). The metrics and log intake
+refuses a `Content-Length` above its 8 MiB by the length alone as well.
+
+A body that is announced and not read never holds a request thread: the HTTP library is vendored
+and patched for that (`vendor/tiny_http/VENDORED.md`). Every connection has a read and a write
+timeout of 10 s; what a refused request left unread is skipped on the connection's own thread, up
+to 64 KiB, and beyond that the connection is closed; nothing is allocated by an announced length.
+A body that is wanted and does not come ends the read after 10 s.
 
 Counters (on `/metrics` and, with the relay's own series, on the box):
 `cmqt_flush_push_requests_total`, `cmqt_flush_push_dropped_total`, `cmqt_flush_push_sent_total`,
 `cmqt_flush_push_failed_total`, `cmqt_flush_push_removed_total`,
 `cmqt_flush_push_rate_limited_total`, `cmqt_flush_push_config_errors_total`,
-`cmqt_flush_push_store_errors_total`, `cmqt_flush_push_thread_errors_total`,
-`cmqt_flush_http_answer_threads_total`, `cmqt_flush_http_unread_inline_total`.
+`cmqt_flush_push_store_errors_total`, `cmqt_flush_push_thread_errors_total`.
 
 ## Page
 
