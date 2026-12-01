@@ -282,8 +282,12 @@ pub const COUNTERS: &[(&str, &str)] = &[
         "Sends made from the dispatcher itself because no thread could be started.",
     ),
     (
+        "cmqt_flush_http_answer_threads_total",
+        "Answers given on a thread of their own because the request announced a body (every answer but the 200 of the intake).",
+    ),
+    (
         "cmqt_flush_http_unread_inline_total",
-        "Refused requests answered on a request thread although their body was unread, because 16 such answers were already waiting for their clients.",
+        "Answers given on the request thread although the request announced a body, because 16 answer threads were already waiting for their clients.",
     ),
     (
         "cmqt_flush_push_removed_total",

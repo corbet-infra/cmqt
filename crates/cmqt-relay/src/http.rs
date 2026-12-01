@@ -702,7 +702,7 @@ fn handle(
         .filter(|p| p.ends_with("/maintenance"))
     {
         let admin = p.ends_with("/admin/maintenance");
-        maintenance_request(rq, auth.as_deref(), admin);
+        maintenance_request(rq, auth.as_deref(), admin, c);
         return;
     }
     if let Some(push) = PUSH.get()
@@ -723,7 +723,7 @@ fn handle(
             .next()
             .is_some_and(|p| p.ends_with("/keep") || p.ends_with("/keep/export"))
     {
-        keep_request(rq, auth.as_deref());
+        keep_request(rq, auth.as_deref(), c);
         return;
     }
     if *rq.method() == tiny_http::Method::Get
@@ -735,7 +735,7 @@ fn handle(
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
             r = r.with_header(h);
         }
-        let _ = rq.respond(r);
+        answer(rq, r, c);
         return;
     }
     let who = authorized(auth.as_deref(), tokens);
@@ -779,7 +779,7 @@ fn handle(
         if let Ok(h) = tiny_http::Header::from_bytes("Cache-Control", "no-store") {
             r = r.with_header(h);
         }
-        let _ = rq.respond(r);
+        answer(rq, r, c);
         return;
     }
     let status = if who.is_none() {
@@ -791,7 +791,7 @@ fn handle(
         let _slot = if logs_ok {
             let Some(slot) = LogSlot::take() else {
                 c.add("cmqt_flush_log_busy_total", 1);
-                let _ = rq.respond(tiny_http::Response::empty(503));
+                answer(rq, tiny_http::Response::empty(503), c);
                 return;
             };
             Some(slot)
@@ -826,7 +826,7 @@ fn handle(
                     }
                     Ok(frames) => send_logs(&frames, logs, c),
                 };
-                let _ = rq.respond(tiny_http::Response::empty(status));
+                intake_answer(rq, status, c);
                 return;
             }
             match prepare_zstd(&body, c) {
@@ -839,18 +839,24 @@ fn handle(
             }
         }
     };
-    if status == 401 || status == 404 {
-        // Refused before its body was read.
-        respond_unread(rq, tiny_http::Response::empty(status), c);
-    } else {
+    intake_answer(rq, status, c);
+}
+
+/// The answer of the metrics and log intake. A 200 means the body was read to its end and is
+/// given on the spot, as it always was; everything else (unauthorised, unknown path, too large,
+/// invalid, hand-over failed) may leave a body unread and goes through `answer`.
+fn intake_answer(rq: tiny_http::Request, status: u16, c: &Arc<Counters>) {
+    if status == 200 {
         let _ = rq.respond(tiny_http::Response::empty(status));
+    } else {
+        answer(rq, tiny_http::Response::empty(status), c);
     }
 }
 
 /// `/hist/keep` (admin login): GET lists the orders and the measured size; POST `{"prefix","end"}`
 /// (end in unix seconds, optional) orders a keep after writing out what RAM holds; DELETE
 /// `?prefix=` stops one. `/hist/keep/export?topic=&start=&end=` streams the kept messages.
-fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>) {
+fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>, c: &Arc<Counters>) {
     let json = |code: u16, body: String| {
         let mut r = tiny_http::Response::from_string(body).with_status_code(code);
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
@@ -859,7 +865,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>) {
         r
     };
     if !crate::keep::admin_ok(auth) {
-        let _ = rq.respond(tiny_http::Response::empty(401));
+        answer(rq, tiny_http::Response::empty(401), c);
         return;
     }
     let url = rq.url().to_string();
@@ -881,7 +887,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>) {
             None,
             None,
         );
-        let _ = rq.respond(r);
+        answer(rq, r, c);
         return;
     }
     let resp = match rq.method() {
@@ -918,7 +924,7 @@ fn keep_request(mut rq: tiny_http::Request, auth: Option<&str>) {
         }
         _ => json(405, String::new()),
     };
-    let _ = rq.respond(resp);
+    answer(rq, resp, c);
 }
 
 fn qparam(url: &str, k: &str) -> Option<String> {
@@ -1016,7 +1022,12 @@ fn maint_load(path: &str) {
 
 /// `/admin/maintenance` (admin login): POST `{"reason"}` sets, DELETE clears, GET shows. The public
 /// `/maintenance` (GET) shows the same marker to the status page.
-fn maintenance_request(mut rq: tiny_http::Request, auth: Option<&str>, admin: bool) {
+fn maintenance_request(
+    mut rq: tiny_http::Request,
+    auth: Option<&str>,
+    admin: bool,
+    c: &Arc<Counters>,
+) {
     let json = |code: u16, body: String| {
         let mut r = tiny_http::Response::from_string(body).with_status_code(code);
         if let Ok(h) = tiny_http::Header::from_bytes("Content-Type", "application/json") {
@@ -1028,11 +1039,11 @@ fn maintenance_request(mut rq: tiny_http::Request, auth: Option<&str>, admin: bo
         r
     };
     if !admin {
-        let _ = rq.respond(json(200, maint_json()));
+        answer(rq, json(200, maint_json()), c);
         return;
     }
     if !crate::keep::admin_ok(auth) {
-        let _ = rq.respond(tiny_http::Response::empty(401));
+        answer(rq, tiny_http::Response::empty(401), c);
         return;
     }
     let resp = match rq.method() {
@@ -1065,7 +1076,7 @@ fn maintenance_request(mut rq: tiny_http::Request, auth: Option<&str>, admin: bo
         }
         _ => json(405, String::new()),
     };
-    let _ = rq.respond(resp);
+    answer(rq, resp, c);
 }
 
 pub fn cache_topics(prefix: &str) -> Vec<String> {
@@ -1098,22 +1109,26 @@ fn screen_ok(auth: Option<&str>, pw: &str) -> bool {
         .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()))
 }
 
-/// Answers that may wait for their client at once, each on a thread of its own (`respond_unread`).
+/// Answers that may wait for their client at once, each on a thread of its own (`answer`).
 const UNREAD_MAX: usize = 16;
 static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Answer a request whose body was NOT read. The HTTP library reads what is left of an announced
-/// body when the request is dropped, on the thread that drops it, and it has no read timeout: a
-/// client that announces a body and never sends it would hold that thread for as long as it
-/// likes. So such a request is answered and dropped on a short-lived thread of its own, and the
-/// request thread goes on at once. Only `UNREAD_MAX` of them wait at a time; past that the
-/// answer is given here after all (counted).
-fn respond_unread<R>(rq: tiny_http::Request, response: tiny_http::Response<R>, c: &Arc<Counters>)
+/// Answer a request. EVERY answer goes through here, except the 200 of the metrics and log
+/// intake, whose body was read to its end.
+///
+/// The HTTP library reads what is left of an announced body when the request is dropped, on the
+/// thread that drops it, and it has no read timeout: a client that announces a body and never
+/// sends it would hold that thread for as long as it likes, and three of them the whole intake.
+/// So a request that announced a body is answered and dropped on a short-lived thread of its
+/// own, and the request thread goes on at once. Only `UNREAD_MAX` of them wait at a time; past
+/// that the answer is given here after all (counted). A request without a body is answered here.
+fn answer<R>(rq: tiny_http::Request, response: tiny_http::Response<R>, c: &Arc<Counters>)
 where
     R: Read + Send + 'static,
 {
     use std::sync::atomic::Ordering;
-    if rq.body_length() == Some(0) {
+    // `None` is no body at all, or a chunked one, which the library does not read on drop.
+    if !rq.body_length().is_some_and(|n| n > 0) {
         let _ = rq.respond(response);
         return;
     }
@@ -1123,8 +1138,9 @@ where
         let _ = rq.respond(response);
         return;
     }
+    c.add("cmqt_flush_http_answer_threads_total", 1);
     let started = std::thread::Builder::new()
-        .name("unread".into())
+        .name("answer".into())
         .stack_size(64 * 1024)
         .spawn(move || {
             let _ = rq.respond(response);
@@ -1159,7 +1175,6 @@ fn push_request(
     let path = rq.url().split('?').next().unwrap_or("").to_string();
     let method = rq.method().to_string();
     let preflight = method == "OPTIONS";
-    let mut read = false;
     let (status, body) = if preflight {
         (if cors.is_some() { 204 } else { 403 }, String::new())
     } else {
@@ -1173,7 +1188,6 @@ fn push_request(
                     // Exactly the announced bytes, which `precheck` found small enough.
                     let n = rq.body_length().unwrap_or(0) as u64;
                     let _ = rq.as_reader().take(n).read_to_end(&mut b);
-                    read = true;
                 }
                 push.request(&method, &path, screen, device, &b)
             }
@@ -1202,11 +1216,7 @@ fn push_request(
             r = r.with_header(h);
         }
     }
-    if read {
-        let _ = rq.respond(r);
-    } else {
-        respond_unread(rq, r, c);
-    }
+    answer(rq, r, c);
 }
 
 /// `GET .../api/v1/messages?topic=<prefix>&start=<s>&end=<s>&limit=<n>`: the box's output history as
@@ -1555,6 +1565,7 @@ mod tests {
     fn a_refused_push_request_is_answered_without_its_body_and_frees_the_thread() {
         use base64::Engine;
         use std::io::Write;
+        let _one_at_a_time = lock(&STALLING);
         let d = crate::webpush::tests::dir("http");
         let (push, _rx, _c) = crate::webpush::tests::service(&d.join("s.json"));
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
@@ -1613,6 +1624,204 @@ mod tests {
         assert!(status.contains(" 200"), "{status}");
         assert_eq!(c.get("cmqt_flush_http_unread_inline_total"), 0);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    const TOKEN: &str = "0123456789abcdefTOKEN";
+
+    /// The relay's request handling (`handle`) behind ONE request thread, sending directly to a
+    /// local UDP socket: a request that held that thread would starve every later one.
+    fn intake() -> (std::net::SocketAddr, Arc<Counters>) {
+        use chacha20poly1305::KeyInit;
+        // Process-wide: the screen login and the push endpoints, set by whichever test is first.
+        let _ = CACHE.set((
+            Mutex::new(crate::cache::Cache::new(1 << 20)),
+            "pw".to_string(),
+        ));
+        PUSH.get_or_init(|| {
+            let d = crate::webpush::tests::dir("intake");
+            let (push, rx, _) = crate::webpush::tests::service(&d.join("s.json"));
+            std::mem::forget(rx);
+            push
+        });
+        let box_side = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = box_side.local_addr().unwrap();
+        std::mem::forget(box_side);
+        let udp = || {
+            let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.connect(target).unwrap();
+            s
+        };
+        let sealer =
+            Sealer::new(chacha20poly1305::ChaCha20Poly1305::new_from_slice(&[1; 32]).unwrap());
+        let pacer = Arc::new(Mutex::new(Pacer::new(200.0, 20.0, 100.0)));
+        let logs = Mutex::new(LogState {
+            sealer: sealer.sibling(),
+            batch_id: 0,
+            out: LogOut::Direct {
+                sock: udp(),
+                pacer: pacer.clone(),
+            },
+        });
+        let state = Mutex::new(State {
+            sealer,
+            sink: Sink::Direct { sock: udp(), pacer },
+        });
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let addr = server.server_addr().to_ip().unwrap();
+        let c = Counters::new(COUNTERS);
+        let tokens = vec![("srv".to_string(), TOKEN.to_string())];
+        let focus: crate::watch::SharedFocus = Default::default();
+        std::thread::spawn({
+            let c = c.clone();
+            move || {
+                for rq in server.incoming_requests() {
+                    handle(rq, &tokens, &state, &logs, &c, &focus);
+                }
+            }
+        });
+        (addr, c)
+    }
+
+    /// The tests that leave connections stalled run one at a time: the answer threads are
+    /// limited for the whole process.
+    static STALLING: Mutex<()> = Mutex::new(());
+
+    /// Send `request` and return the connection (still open) and the status line of the answer.
+    fn ask(addr: std::net::SocketAddr, request: &str) -> (std::net::TcpStream, String) {
+        use std::io::Write;
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all(request.as_bytes()).unwrap();
+        let (mut got, mut buf) = (Vec::new(), [0u8; 512]);
+        while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut buf) {
+                Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                other => panic!("no answer to {request:?}: {other:?}"),
+            }
+        }
+        let status = String::from_utf8_lossy(&got)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        (s, status)
+    }
+
+    /// A request on an early path announces a body of 100 000 bytes and never sends it. It gets
+    /// `status`, and with its connection still open the one request thread takes a metrics POST.
+    fn stalled_then_metrics(request_line: &str, headers: &str, status: &str) {
+        let _one_at_a_time = lock(&STALLING);
+        let (addr, c) = intake();
+        let (_open, got) = ask(
+            addr,
+            &format!(
+                "{request_line} HTTP/1.1\r\nHost: x\r\n{headers}Content-Length: 100000\r\n\r\n"
+            ),
+        );
+        assert!(got.contains(status), "{request_line}: {got}");
+        let body = r#"{"resourceMetrics":[]}"#;
+        let (_s, got) = ask(
+            addr,
+            &format!(
+                "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        );
+        assert!(got.contains(" 200"), "metrics after {request_line}: {got}");
+        // The stalled request was answered on a thread of its own, the metrics request was not.
+        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 1);
+        assert_eq!(c.get("cmqt_flush_http_unread_inline_total"), 0);
+    }
+
+    fn bearer_header() -> String {
+        format!("Authorization: Bearer {TOKEN}\r\n")
+    }
+
+    #[test]
+    fn stalled_body_public_maintenance() {
+        stalled_then_metrics("GET /maintenance", "", " 200");
+    }
+
+    #[test]
+    fn stalled_body_admin_maintenance_without_login() {
+        stalled_then_metrics("POST /admin/maintenance", "", " 401");
+    }
+
+    #[test]
+    fn stalled_body_messages_without_login() {
+        stalled_then_metrics("GET /hist/api/v1/messages?topic=x", "", " 401");
+    }
+
+    #[test]
+    fn stalled_body_discovery_of_a_device() {
+        // The device asks for its own discovery; another device's is refused. Both are answers.
+        stalled_then_metrics("GET /sd/v1/srv", &bearer_header(), " 200");
+        stalled_then_metrics("GET /sd/v1/other/cpu", &bearer_header(), " 403");
+    }
+
+    #[test]
+    fn stalled_body_metrics_and_logs_without_a_token() {
+        stalled_then_metrics("POST /v1/metrics", "", " 401");
+        stalled_then_metrics(
+            "POST /v1/logs",
+            "Authorization: Bearer not-a-token-not-a-token\r\n",
+            " 401",
+        );
+    }
+
+    #[test]
+    fn stalled_body_unknown_path_and_wrong_method() {
+        stalled_then_metrics("POST /v1/nowhere", &bearer_header(), " 404");
+        stalled_then_metrics("PUT /v1/metrics", &bearer_header(), " 404");
+        stalled_then_metrics("GET /", "", " 401");
+    }
+
+    #[test]
+    fn stalled_body_push_paths() {
+        stalled_then_metrics("POST /push/subscribe", "", " 401");
+        stalled_then_metrics(
+            "POST /push/send",
+            "Authorization: Bearer not-a-token-not-a-token\r\n",
+            " 401",
+        );
+        stalled_then_metrics("GET /push/vapid", "", " 200");
+        stalled_then_metrics("PATCH /push/send", "", " 405");
+        stalled_then_metrics(
+            "OPTIONS /push/subscribe",
+            "Origin: https://elsewhere.example\r\n",
+            " 403",
+        );
+    }
+
+    #[test]
+    fn a_complete_metrics_request_is_answered_on_the_request_thread() {
+        // The 200 of the intake does not take the detour, although it announced a body.
+        let (addr, c) = intake();
+        for (path, body) in [
+            ("/v1/metrics", r#"{"resourceMetrics":[]}"#),
+            ("/v1/logs", r#"{"resourceLogs":[]}"#),
+        ] {
+            let (_s, got) = ask(
+                addr,
+                &format!(
+                    "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            );
+            assert!(got.contains(" 200"), "{path}: {got}");
+        }
+        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 0);
+        assert_eq!(c.get("cmqt_flush_messages_total"), 1);
+        assert_eq!(c.get("cmqt_flush_log_requests_total"), 1);
+        // An invalid body is not a 200: that answer does take it.
+        let (_s, got) = ask(
+            addr,
+            &format!(
+                "POST /v1/metrics HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {TOKEN}\r\nContent-Length: 2\r\n\r\n{{]"
+            ),
+        );
+        assert!(got.contains(" 400"), "{got}");
+        assert_eq!(c.get("cmqt_flush_http_answer_threads_total"), 1);
     }
 
     #[test]

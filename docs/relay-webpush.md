@@ -51,17 +51,20 @@ refused.
 Who may ask is settled before any body is read. A request that is not authorised gets its 401 at
 once. A body is read only for `subscribe` and `send`, only with a `Content-Length` (411 without)
 and only up to 3 KiB (413 above, by the announced length alone). The HTTP library reads the rest
-of an announced body when it lets go of a request and has no read timeout; an answer to a request
-whose body was not read is therefore given on a short-lived thread of its own (at most 16 at a
-time), so a client that announces a body and sends none cannot hold a request thread. The same
-holds for the 401 and 404 of the metrics and log intake.
+of an announced body when it lets go of a request and has no read timeout. So EVERY answer of the
+relay's HTTP side to a request that announced a body is given on a short-lived thread of its own
+(at most 16 at a time; `cmqt_flush_http_answer_threads_total`), on every path and for every
+status: push, maintenance, keep, history, discovery, and the 401, 404, 400 and 503 of the metrics
+and log intake. A client that announces a body and sends none cannot hold a request thread. The
+one exception is the 200 of the metrics and log intake, whose body was read to its end: it is
+answered where it always was.
 
 Counters (on `/metrics` and, with the relay's own series, on the box):
 `cmqt_flush_push_requests_total`, `cmqt_flush_push_dropped_total`, `cmqt_flush_push_sent_total`,
 `cmqt_flush_push_failed_total`, `cmqt_flush_push_removed_total`,
 `cmqt_flush_push_rate_limited_total`, `cmqt_flush_push_config_errors_total`,
 `cmqt_flush_push_store_errors_total`, `cmqt_flush_push_thread_errors_total`,
-`cmqt_flush_http_unread_inline_total`.
+`cmqt_flush_http_answer_threads_total`, `cmqt_flush_http_unread_inline_total`.
 
 ## Page
 
