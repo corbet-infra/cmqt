@@ -102,3 +102,18 @@ a.tile:hover, a.tile:focus-visible { border-color: var(--fg); outline: none; }
 .topology .node.s-issue { stroke: var(--red); stroke-width: 4; }
 .topology .node.s-issue.k-orange { stroke: var(--orange); }
 .topology .node.s-unknown, .topology .node.s-greyed { stroke: var(--grey); }
+
+/* "Alerts on this phone": one quiet line below the board, also reachable while the overlay covers the board. */
+#alerts {
+  position: relative; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--edge);
+  background: var(--bg); color: var(--grey); font-size: .9rem;
+}
+#alerts button, #alerts input {
+  font: inherit; color: var(--fg); background: var(--tile); border: 1px solid var(--edge); border-radius: 6px;
+  padding: 6px 12px; min-height: 36px;
+}
+#alerts form { display: flex; gap: 8px; }
+#alerts form[hidden], #alerts button[hidden] { display: none; }
+#alerts p { margin: 0; flex-basis: 100%; }
+#alerts p:empty { display: none; }

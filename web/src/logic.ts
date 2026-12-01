@@ -121,3 +121,31 @@ export function issueOrange(state: string, c: string | undefined): boolean {
 export function stackOrder(tiles: LayoutTile[]): LayoutTile[] {
   return [...tiles].sort((a, b) => a.grid.y - b.grid.y || a.grid.x - b.grid.x);
 }
+
+/** What this browser can do about alerts: Web Push needs a service worker, the Push API and notifications; on iOS these exist only in the page installed to the Home Screen. */
+export function alertsSupport(b: {
+  serviceWorker: boolean;
+  pushManager: boolean;
+  notification: boolean;
+  ios: boolean;
+  standalone: boolean;
+}): "ready" | "install-first" | "unsupported" {
+  if (b.serviceWorker && b.pushManager && b.notification) return "ready";
+  return b.ios && !b.standalone ? "install-first" : "unsupported";
+}
+
+/** The bytes of a base64url string (the form of a VAPID public key), with or without padding. */
+export function base64UrlBytes(s: string): Uint8Array<ArrayBuffer> {
+  const b64 = s.replace(/=+$/, "").replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/** The value of an HTTP Basic Authorization header; the password is taken as UTF-8. */
+export function basicAuth(user: string, password: string): string {
+  let bin = "";
+  for (const b of new TextEncoder().encode(`${user}:${password}`)) bin += String.fromCharCode(b);
+  return `Basic ${btoa(bin)}`;
+}

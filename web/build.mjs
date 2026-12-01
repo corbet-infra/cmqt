@@ -1,8 +1,10 @@
-// Bundle src/main.ts with mqtt.js into dist/ next to index.html and style.css.
-import { copyFileSync, mkdirSync, statSync } from "node:fs";
+// Bundle src/main.ts with mqtt.js into dist/ next to index.html and style.css, with the web app
+// manifest, the service worker and the icons (drawn here, see icon.mjs).
+import { copyFileSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 import { readFileSync } from "node:fs";
 import { build } from "esbuild";
+import { iconPng } from "./icon.mjs";
 
 mkdirSync("dist", { recursive: true });
 await build({
@@ -15,7 +17,10 @@ await build({
   outfile: "dist/app.js",
   legalComments: "none",
 });
-for (const f of ["index.html", "style.css"]) copyFileSync(f, `dist/${f}`);
+for (const f of ["index.html", "style.css", "manifest.webmanifest", "sw.js"]) copyFileSync(f, `dist/${f}`);
+for (const [name, size] of [["icon-192.png", 192], ["icon-512.png", 512], ["apple-touch-icon.png", 180]]) {
+  writeFileSync(`dist/${name}`, iconPng(size));
+}
 const raw = statSync("dist/app.js").size;
 const gz = gzipSync(readFileSync("dist/app.js")).length;
 console.log(`dist/app.js ${raw} bytes, ${gz} bytes gzipped`);
