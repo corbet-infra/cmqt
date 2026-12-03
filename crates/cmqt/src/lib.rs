@@ -175,6 +175,7 @@ pub struct Online {
     pub state: OnlineState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t: Option<u64>,
+    /// The period between heartbeats (the server publishes `_online` at least this often); the staleness rule counts in it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

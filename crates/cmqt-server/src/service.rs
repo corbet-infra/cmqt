@@ -1,7 +1,8 @@
 //! The running service: ONE broker connection (both trees on it), one evaluation loop.
 //!
 //! Outgoing bytes are the budget of the box (1 GB/month free egress, charter D50): a tile is published only when its displayed value or state
-//! changes (retained, so nothing is resent), `_online` is the only heartbeat (every 120 s), `_focus` goes out only when the set changes.
+//! changes (retained, so nothing is resent), `_online` is the only heartbeat (every
+//! `online_every_s`, rounded up to whole evaluation ticks; see [`heartbeat_period_s`]), `_focus` goes out only when the set changes.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -99,7 +100,10 @@ fn connect(cfg: &Config) -> Vec<Link> {
                 tracker: Tracker::default(),
                 expiry,
                 last_online: None,
-                online_every: Duration::from_secs(cfg.online_every_s),
+                online_every: Duration::from_secs(heartbeat_period_s(
+                    cfg.interval_s,
+                    cfg.online_every_s,
+                )),
                 wanted: HashSet::new(),
                 clean_due: true,
             })
@@ -277,24 +281,46 @@ fn evaluate(
             OnlineState::Online
         },
         t: Some(now),
-        interval_s: Some(cfg.interval_s),
+        // The period between heartbeats, not the evaluation interval: clients call the box unreachable after 3 x interval_s without one.
+        interval_s: Some(link.online_every.as_secs()),
         generation: Some(board.generation.clone()),
         degraded: degraded.map(str::to_string),
     };
-    // The heartbeat: when the state, the generation or the degradation changed, else every online_every_s (default 120; not every
-    // evaluation: each message costs outgoing bytes on the box).
+    // The heartbeat: when the state, the generation or the degradation changed, else every heartbeat period (online_every_s, default 120,
+    // rounded up to whole ticks; not every evaluation: each message costs outgoing bytes on the box).
     let key = format!(
         "{:?}{:?}{:?}",
         online.state, online.generation, online.degraded
     );
     let due = match &link.last_online {
-        Some((at, k)) => *k != key || at.elapsed() >= link.online_every,
+        Some((at, k)) => {
+            *k != key
+                || heartbeat_due(
+                    at.elapsed(),
+                    link.online_every,
+                    Duration::from_secs(cfg.interval_s),
+                )
+        }
         None => true,
     };
     if due && let Ok(p) = serde_json::to_vec(&online) {
         link.publish(topic::ONLINE, p);
         link.last_online = Some((Instant::now(), key));
     }
+}
+
+/// The heartbeat period actually used: `online_every_s` rounded up to a whole number of evaluation ticks (the heartbeat is only checked on a
+/// tick), never below one tick. `_online.interval_s` carries this period, so a client's staleness limit (3 x interval_s) is measured
+/// against the real gap between heartbeats, not against the evaluation interval.
+pub fn heartbeat_period_s(interval_s: u64, online_every_s: u64) -> u64 {
+    let tick = interval_s.max(1);
+    online_every_s.div_ceil(tick).max(1) * tick
+}
+
+/// Due when the last heartbeat is one period old, give or take half a tick: the ticks drift by milliseconds, and a strict `>=` let a
+/// 120 s heartbeat slip to the next tick (180 s, exactly a client's limit when `_online` said 60).
+fn heartbeat_due(elapsed: Duration, period: Duration, tick: Duration) -> bool {
+    elapsed + tick / 2 >= period
 }
 
 /// Topics under a tree that this server publishes besides the tiles and layouts of the board (they are never cleared), or that another party owns.
@@ -424,7 +450,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     // The foveal focus (contract section 8): the (device, subsystem) pairs whose DeviceAttention alert is firing, as a live message on `internal/_focus`.
     // VictoriaMetrics is asked every 15 s (local, free), but a report goes out only when the set CHANGED (and once after every (re)connect): the box pays for every
-    // message. The relay must not treat silence as "nothing is firing" (the heartbeat is `internal/_online`, every 120 s).
+    // message. The relay must not treat silence as "nothing is firing" (the heartbeat is each tree's `_online`, every heartbeat period).
     let mut last_focus: Option<(String, u64)> = None;
     // The kiosk's system feed (cksk, owner 2026-11-21: it runs off the relay, not a file on srv): link rates and pool aggregates as ONE retained document
     // `internal/srv/_system` in the old host feed's schema. Every 30 s the box is asked; it is published only when the document CHANGED (and once after every
@@ -573,6 +599,19 @@ pub async fn run(cfg: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_period_is_whole_ticks_and_never_slips_a_tick() {
+        assert_eq!(heartbeat_period_s(60, 120), 120);
+        assert_eq!(heartbeat_period_s(60, 100), 120);
+        assert_eq!(heartbeat_period_s(60, 30), 60);
+        assert_eq!(heartbeat_period_s(30, 120), 120);
+        let (period, tick) = (Duration::from_secs(120), Duration::from_secs(60));
+        // The second tick after a heartbeat arrives a few milliseconds early or late: due either way, never only on the third.
+        assert!(heartbeat_due(Duration::from_millis(119_990), period, tick));
+        assert!(heartbeat_due(Duration::from_millis(120_010), period, tick));
+        assert!(!heartbeat_due(Duration::from_millis(60_010), period, tick));
+    }
     use crate::dashboard::{Screen, TileDef, TreeBoard};
     use cmqt::Grid;
 

@@ -36,10 +36,11 @@ tile computes `v`, `d` (unit and decimals), `c` (threshold colour; a tile with `
 
 Publishing: retained, QoS 1, only when `d`, `c` or `s` changed (a tile's `t` is
 the time of its last change; nothing is re-sent periodically). Only `_online`
-carries a message expiry (3 x `interval_s`) and goes out every interval. Everything is re-sent after a (re)connect. Each tree
+carries a message expiry and goes out every heartbeat period (`online_every_s` rounded up to whole evaluation ticks), which
+its own `interval_s` field carries. Everything is re-sent after a (re)connect. Each tree
 has its own connection and its own retained last will on `_online`.
 `_layout` (grid from `gridPos`, links, topology), `_playlist` (issues first)
-and `_online` (every interval, with the generation id) are published as in §5.
+and `_online` (every heartbeat period, with the generation id) are published as in §5.
 On a generation mismatch (dashboards vs `prometheus_manifest`) `_online` says
 `generation-mismatch` and no tile values go out.
 
