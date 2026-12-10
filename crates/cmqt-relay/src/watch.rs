@@ -15,8 +15,13 @@ pub struct Config {
     pub mqtt_url: String,
     pub user: String,
     pub password_file: String,
-    /// File holding the ntfy topic (the topic is the credential).
+    /// File holding the ntfy topic (on ntfy.sh the topic is the credential).
     pub ntfy_topic_file: String,
+    /// File holding an ntfy access token (`tk_...`), sent as `Authorization: Bearer`: a server with
+    /// access control (a self-hosted ntfy with `auth-default-access: deny-all`) refuses anonymous
+    /// publishers. Absent: the message goes without credentials (ntfy.sh).
+    #[serde(default)]
+    pub ntfy_token_file: Option<String>,
     #[serde(default = "default_ntfy")]
     pub ntfy_base: String,
     #[serde(default = "default_silence")]
@@ -205,11 +210,19 @@ pub(crate) fn read_line(path: &str) -> Result<String, String> {
     Ok(s.lines().next().unwrap_or("").trim().to_string())
 }
 
-fn notify(cfg: &Config, topic: &str, title: &str, body: &str) {
-    let url = format!("{}/{}", cfg.ntfy_base.trim_end_matches('/'), topic);
-    let r = ureq::post(&url)
-        .header("Title", title)
-        .send(body.as_bytes());
+/// Where the watcher's messages go: the topic and, for a server with access control, the token.
+struct Dest {
+    topic: String,
+    token: Option<String>,
+}
+
+fn notify(cfg: &Config, dest: &Dest, title: &str, body: &str) {
+    let url = format!("{}/{}", cfg.ntfy_base.trim_end_matches('/'), dest.topic);
+    let mut req = ureq::post(&url).header("Title", title);
+    if let Some(t) = &dest.token {
+        req = req.header("Authorization", &format!("Bearer {t}"));
+    }
+    let r = req.send(body.as_bytes());
     if let Err(e) = r {
         eprintln!("cmqt flush: ntfy: {e}");
     }
@@ -219,7 +232,13 @@ fn notify(cfg: &Config, topic: &str, title: &str, body: &str) {
 pub fn spawn(cfg: Config, focus: SharedFocus) -> Result<(), String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let pw = read_line(&cfg.password_file)?;
-    let topic = read_line(&cfg.ntfy_topic_file)?;
+    let dest = Dest {
+        topic: read_line(&cfg.ntfy_topic_file)?,
+        token: match &cfg.ntfy_token_file {
+            Some(f) => Some(read_line(f)?).filter(|t| !t.is_empty()),
+            None => None,
+        },
+    };
     let last = Arc::new(Mutex::new(Instant::now()));
     let degraded: Degraded = Arc::new(Mutex::new(None));
     let (l2, c2, d2) = (last.clone(), cfg.clone(), degraded.clone());
@@ -303,7 +322,7 @@ pub fn spawn(cfg: Config, focus: SharedFocus) -> Result<(), String> {
             match s.tick(since, deg.as_ref().map(|(d, _)| *d)) {
                 Some(Alarm::Silent) => notify(
                     &cfg,
-                    &topic,
+                    &dest,
                     "Observability box silent",
                     &format!(
                         "Nothing has arrived from the box over the tile link for {} s.",
@@ -314,7 +333,7 @@ pub fn spawn(cfg: Config, focus: SharedFocus) -> Result<(), String> {
                     let (d, r) = deg.unwrap_or_default();
                     notify(
                         &cfg,
-                        &topic,
+                        &dest,
                         "Observability box degraded",
                         &format!(
                             "The box publishes, but {} ({r}, for {} s): its own alerts may not reach you.",
@@ -325,7 +344,7 @@ pub fn spawn(cfg: Config, focus: SharedFocus) -> Result<(), String> {
                 }
                 Some(Alarm::Back) => notify(
                     &cfg,
-                    &topic,
+                    &dest,
                     "Observability box back",
                     "The box is publishing tiles again, its pipeline healthy.",
                 ),
