@@ -1,7 +1,7 @@
 {
   "name": "Status",
   "short_name": "Status",
-  "description": "Status board and alerts",
+  "description": "Status board",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

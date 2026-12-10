@@ -12,7 +12,6 @@ import {
   type Online,
   type TileMsg,
 } from "./logic.ts";
-import { mountAlerts } from "./push.ts";
 import { drawTopology, paintNode } from "./topology.ts";
 
 // Maintenance marker of the relay (set by an operator): shown as a banner above the board. It arrives as the retained topic
@@ -42,11 +41,6 @@ const host: HostInfo | null =
 declare const __BROKER__: string;
 const brokerUrl = __BROKER__ || `wss://${location.host}`;
 const tree = host?.tld === "ch" ? "public" : "internal";
-// The relay's push endpoints are reached under the page's own origin (/push/...). Nothing a link or the page's content
-// says can change that: the screen password and the subscription go there. Only the build can name another address
-// (CMQT_PUSH_BASE, for development; see build.mjs).
-declare const __PUSH_BASE__: string;
-const pushBase = __PUSH_BASE__.replace(/\/+$/, "");
 
 // The public tree is anonymous. The internal tree needs the screen login,
 // asked once per browser session and never put in the URL or the page.
@@ -229,4 +223,3 @@ function main(): void {
 }
 
 main();
-void mountAlerts(pushBase);

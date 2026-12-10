@@ -15,9 +15,3 @@ burst = 20
 # This process's counters as series every 60 s (tag job="relay"); on unless:
 # [self_metrics]
 # enabled = false
-# Web Push to subscribed phones (docs/relay-webpush.md); needs screen_password_file:
-# [webpush]
-# vapid_private_key_file = "/home/user/relay/vapid.key"   # P-256 private key, mode 0600
-# subject = "mailto:ops@example.org"
-# subscriptions_file = "/home/user/relay/subscriptions.json"
-# allow_origins = ["https://status.example.org"]          # only if the page is on another origin

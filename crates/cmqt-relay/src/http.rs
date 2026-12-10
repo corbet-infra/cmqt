@@ -27,8 +27,6 @@ use tokio::runtime::{Handle, Runtime};
 const MAX_BODY: u64 = 8 * 1024 * 1024;
 static CACHE: std::sync::OnceLock<(std::sync::Mutex<crate::cache::Cache>, String)> =
     std::sync::OnceLock::new();
-/// Web Push, when `[webpush]` is configured.
-static PUSH: std::sync::OnceLock<crate::webpush::Handle> = std::sync::OnceLock::new();
 const DEFAULT_QUEUE: &str = "relay_datagrams";
 const DEFAULT_LOG_QUEUE: &str = "relay_log_datagrams";
 /// Without a queue a log request waits for unused rate itself; longer than this and it gets a 503.
@@ -527,24 +525,6 @@ pub fn run(mut cfg: Config) -> Result<(), String> {
             pw.trim().to_string(),
         ));
     }
-    if let Some(w) = &cfg.webpush {
-        // Push is an extra: whatever is wrong with it, the relay starts and carries metrics and
-        // logs as before, with push off.
-        let started = if CACHE.get().is_none() {
-            Err("it needs screen_password_file (the login of its subscribe endpoint)".to_string())
-        } else {
-            crate::webpush::start(w, counters.clone())
-        };
-        match started {
-            Ok(push) => {
-                let _ = PUSH.set(push);
-            }
-            Err(e) => {
-                counters.add("cmqt_flush_push_config_errors_total", 1);
-                eprintln!("cmqt flush: push is OFF: {e}");
-            }
-        }
-    }
     if let Some(kc) = cfg.keep.clone() {
         crate::keep::init(kc)?;
     }
@@ -703,17 +683,6 @@ fn handle(
     {
         let admin = p.ends_with("/admin/maintenance");
         maintenance_request(rq, auth.as_deref(), admin);
-        return;
-    }
-    if let Some(push) = PUSH.get()
-        && rq
-            .url()
-            .split('?')
-            .next()
-            .is_some_and(crate::webpush::is_push_path)
-    {
-        let screen_password = CACHE.get().map(|(_, pw)| pw.as_str());
-        push_request(rq, push, auth.as_deref(), tokens, screen_password);
         return;
     }
     if crate::keep::enabled()
@@ -1097,71 +1066,6 @@ fn screen_ok(auth: Option<&str>, pw: &str) -> bool {
         .is_some_and(|d| eq(&d, format!("screen:{pw}").as_bytes()))
 }
 
-/// The push endpoints (`webpush::Handle::request`): `subscribe` and `test` take the screen
-/// login, `send` a device token, `vapid` nothing. Who may ask is settled BEFORE any body is read,
-/// and a body is read only where one is wanted and announced as small enough. A page on another
-/// origin is answered only when that origin is in `allow_origins` (CORS, preflight included).
-fn push_request(
-    mut rq: tiny_http::Request,
-    push: &crate::webpush::Handle,
-    auth: Option<&str>,
-    tokens: &[(String, String)],
-    screen_password: Option<&str>,
-) {
-    use crate::webpush::{Body, Handle};
-    let origin = rq
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Origin"))
-        .map(|h| h.value.as_str().to_string());
-    let cors = push.svc.cors(origin.as_deref());
-    let path = rq.url().split('?').next().unwrap_or("").to_string();
-    let method = rq.method().to_string();
-    let preflight = method == "OPTIONS";
-    let (status, body) = if preflight {
-        (if cors.is_some() { 204 } else { 403 }, String::new())
-    } else {
-        let screen = screen_password.is_some_and(|pw| screen_ok(auth, pw));
-        let device = authorized(auth, tokens);
-        match Handle::precheck(&method, &path, screen, device.is_some(), rq.body_length()) {
-            Err(answer) => answer,
-            Ok(wanted) => {
-                let mut b = Vec::new();
-                if wanted == Body::Read {
-                    // Exactly the announced bytes, which `precheck` found small enough.
-                    let n = rq.body_length().unwrap_or(0) as u64;
-                    let _ = rq.as_reader().take(n).read_to_end(&mut b);
-                }
-                push.request_at(Instant::now(), &method, &path, screen, device, &b)
-            }
-        }
-    };
-    let mut headers = vec![
-        ("Content-Type", "application/json"),
-        ("Cache-Control", "no-store"),
-    ];
-    if let Some(o) = cors {
-        headers.extend([("Access-Control-Allow-Origin", o), ("Vary", "Origin")]);
-        if preflight {
-            headers.extend([
-                ("Access-Control-Allow-Methods", "GET, POST, DELETE"),
-                (
-                    "Access-Control-Allow-Headers",
-                    "Authorization, Content-Type",
-                ),
-                ("Access-Control-Max-Age", "600"),
-            ]);
-        }
-    }
-    let mut r = tiny_http::Response::from_string(body).with_status_code(status);
-    for (k, v) in headers {
-        if let Ok(h) = tiny_http::Header::from_bytes(k, v) {
-            r = r.with_header(h);
-        }
-    }
-    let _ = rq.respond(r);
-}
-
 /// `GET .../api/v1/messages?topic=<prefix>&start=<s>&end=<s>&limit=<n>`: the box's output history as
 /// `{"status":"success","data":[{"topic","t":<s>,"payload":<json or string>}]}`; HTTP Basic, user `screen`.
 fn messages(
@@ -1504,86 +1408,17 @@ mod tests {
         assert_eq!(c.get("cmqt_flush_messages_total"), 0);
     }
 
-    #[test]
-    fn a_refused_push_request_is_answered_without_its_body_and_frees_the_thread() {
-        use base64::Engine;
-        use std::io::Write;
-        let _one_at_a_time = lock(&STALLING);
-        let d = crate::webpush::tests::dir("http");
-        let (push, _rx, _c) = crate::webpush::tests::service(&d.join("s.json"));
-        let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());
-        let addr = server.server_addr().to_ip().unwrap();
-        let tokens = vec![("box".to_string(), "0123456789abcdefTOKEN".to_string())];
-        // ONE request thread: a request that held it would starve every later one.
-        std::thread::spawn({
-            let server = server.clone();
-            move || {
-                for rq in server.incoming_requests() {
-                    let auth = rq
-                        .headers()
-                        .iter()
-                        .find(|h| h.field.equiv("Authorization"))
-                        .map(|h| h.value.as_str().to_string());
-                    push_request(rq, &push, auth.as_deref(), &tokens, Some("pw"));
-                }
-            }
-        });
-        // Send a request head and nothing after it; the connection stays open with the caller.
-        let ask = |head: &str| {
-            let mut s = std::net::TcpStream::connect(addr).unwrap();
-            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            s.write_all(head.as_bytes()).unwrap();
-            let (mut got, mut buf) = (Vec::new(), [0u8; 512]);
-            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
-                match s.read(&mut buf) {
-                    Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
-                    other => panic!("no answer to {head:?}: {other:?}"),
-                }
-            }
-            let status = String::from_utf8_lossy(&got)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            (s, status)
-        };
-        // Announces a megabyte, sends none of it, has no login.
-        let (_open1, status) =
-            ask("POST /push/subscribe HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n");
-        assert!(status.contains(" 401"), "{status}");
-        let (_open2, status) = ask(
-            "POST /push/send HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer wrong-token-wrong-token\r\nContent-Length: 2000\r\n\r\n",
-        );
-        assert!(status.contains(" 401"), "{status}");
-        // The screen login, and a length above the limit: refused by the length alone.
-        let basic = base64::engine::general_purpose::STANDARD.encode("screen:pw");
-        let (_open3, status) = ask(&format!(
-            "POST /push/subscribe HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nContent-Length: 1000000\r\n\r\n"
-        ));
-        assert!(status.contains(" 413"), "{status}");
-        // All three connections are still open and silent, and the one request thread answers.
-        let (_s, status) = ask("GET /push/vapid HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(status.contains(" 200"), "{status}");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     const TOKEN: &str = "0123456789abcdefTOKEN";
 
     /// The relay's request handling (`handle`) behind ONE request thread, sending directly to a
     /// local UDP socket: a request that held that thread would starve every later one.
     fn intake() -> (std::net::SocketAddr, Arc<Counters>) {
         use chacha20poly1305::KeyInit;
-        // Process-wide: the screen login and the push endpoints, set by whichever test is first.
+        // Process-wide: the screen login, set by whichever test is first.
         let _ = CACHE.set((
             Mutex::new(crate::cache::Cache::new(1 << 20)),
             "pw".to_string(),
         ));
-        PUSH.get_or_init(|| {
-            let d = crate::webpush::tests::dir("intake");
-            let (push, rx, _) = crate::webpush::tests::service(&d.join("s.json"));
-            std::mem::forget(rx);
-            push
-        });
         let box_side = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let target = box_side.local_addr().unwrap();
         std::mem::forget(box_side);
@@ -1741,23 +1576,6 @@ mod tests {
         stalled_then_metrics("POST /v1/nowhere", &bearer_header(), " 404");
         stalled_then_metrics("PUT /v1/metrics", &bearer_header(), " 404");
         stalled_then_metrics("GET /", "", " 401");
-    }
-
-    #[test]
-    fn stalled_body_push_paths() {
-        stalled_then_metrics("POST /push/subscribe", "", " 401");
-        stalled_then_metrics(
-            "POST /push/send",
-            "Authorization: Bearer not-a-token-not-a-token\r\n",
-            " 401",
-        );
-        stalled_then_metrics("GET /push/vapid", "", " 200");
-        stalled_then_metrics("PATCH /push/send", "", " 405");
-        stalled_then_metrics(
-            "OPTIONS /push/subscribe",
-            "Origin: https://elsewhere.example\r\n",
-            " 403",
-        );
     }
 
     #[test]
@@ -2053,22 +1871,12 @@ mod tests {
     fn an_absurd_content_length_is_refused_and_not_allocated() {
         let _one_at_a_time = lock(&STALLING);
         let (addr, c) = intake();
-        let basic = {
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode("screen:pw")
-        };
         // The largest length a header can announce, and one that is merely enormous (a terabyte).
         for length in [usize::MAX.to_string(), (1u64 << 40).to_string()] {
             for (line, headers, status) in [
                 ("POST /v1/metrics", String::new(), " 401"),
                 ("POST /v1/metrics", bearer_header(), " 400"),
                 ("POST /v1/logs", bearer_header(), " 400"),
-                (
-                    "POST /push/subscribe",
-                    format!("Authorization: Basic {basic}\r\n"),
-                    " 413",
-                ),
-                ("POST /push/send", bearer_header(), " 413"),
                 ("GET /maintenance", String::new(), " 200"),
             ] {
                 let (_open, got) = ask(
@@ -2085,7 +1893,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(c.get("cmqt_flush_messages_total"), 12);
+        assert_eq!(c.get("cmqt_flush_messages_total"), 8);
     }
 
     #[test]

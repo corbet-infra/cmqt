@@ -17,8 +17,6 @@ mod reassemble;
 mod selfmetrics;
 mod unseal;
 mod watch;
-mod webpush;
-mod webpush_crypto;
 mod wire;
 
 fn load<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {

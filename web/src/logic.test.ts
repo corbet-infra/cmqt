@@ -2,9 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  alertsSupport,
-  base64UrlBytes,
-  basicAuth,
   colourClass,
   issueOrange,
   freshness,
@@ -90,26 +87,4 @@ test("issueOrange: only an issue with the orange colour", () => {
   assert.equal(issueOrange("issue", "red"), false);
   assert.equal(issueOrange("issue", undefined), false);
   assert.equal(issueOrange("ok", "orange"), false);
-});
-
-test("alerts need the Push API; an iPhone gets it only for the installed page", () => {
-  const all = { serviceWorker: true, pushManager: true, notification: true, ios: false, standalone: false };
-  assert.equal(alertsSupport(all), "ready");
-  assert.equal(alertsSupport({ ...all, ios: true, standalone: true }), "ready");
-  // Safari on iOS in a browser tab has no PushManager: the hint to install comes first.
-  assert.equal(alertsSupport({ ...all, pushManager: false, ios: true }), "install-first");
-  assert.equal(alertsSupport({ ...all, pushManager: false, notification: false, ios: true }), "install-first");
-  // Installed and still without it (an old iOS), or any other browser without it.
-  assert.equal(alertsSupport({ ...all, pushManager: false, ios: true, standalone: true }), "unsupported");
-  assert.equal(alertsSupport({ ...all, serviceWorker: false }), "unsupported");
-  assert.equal(alertsSupport({ ...all, notification: false }), "unsupported");
-});
-
-test("a VAPID key is decoded from base64url and the screen login is HTTP Basic", () => {
-  assert.deepEqual([...base64UrlBytes("BP4z")], [0x04, 0xfe, 0x33]);
-  assert.deepEqual([...base64UrlBytes("_-8")], [0xff, 0xef]);
-  assert.deepEqual([...base64UrlBytes("_-8=")], [0xff, 0xef]);
-  assert.equal(base64UrlBytes("BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8").length, 65);
-  assert.equal(basicAuth("screen", "pa:ss"), `Basic ${Buffer.from("screen:pa:ss").toString("base64")}`);
-  assert.equal(basicAuth("screen", "z\u00fcrich"), `Basic ${Buffer.from("screen:z\u00fcrich", "utf8").toString("base64")}`);
 });

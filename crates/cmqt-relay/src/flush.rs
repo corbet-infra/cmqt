@@ -100,9 +100,6 @@ pub struct Config {
     /// HTTP mode: the counters of this process as series, every 60 s. On unless
     /// `[self_metrics] enabled = false`.
     pub self_metrics: Option<SelfMetrics>,
-    /// HTTP mode: Web Push to subscribed phones (see `docs/relay-webpush.md`); needs
-    /// `screen_password_file`. Unset: the push endpoints do not exist.
-    pub webpush: Option<crate::webpush::Config>,
 }
 
 #[derive(Deserialize, Clone, Copy)]
@@ -248,42 +245,6 @@ pub const COUNTERS: &[(&str, &str)] = &[
     (
         "cmqt_flush_internal_send_errors_total",
         "Batches of the relay's own metrics (probes, counters) that could not be handed over; not in the queue or send errors.",
-    ),
-    (
-        "cmqt_flush_push_requests_total",
-        "Push messages accepted for sending (send and test requests).",
-    ),
-    (
-        "cmqt_flush_push_dropped_total",
-        "Push messages refused with 503 because 16 were already waiting.",
-    ),
-    (
-        "cmqt_flush_push_sent_total",
-        "Push messages a push service accepted, counted per subscription.",
-    ),
-    (
-        "cmqt_flush_push_failed_total",
-        "Push messages a push service refused or that did not reach it, per subscription.",
-    ),
-    (
-        "cmqt_flush_push_rate_limited_total",
-        "Push messages refused with 429: more than 30 in ten minutes.",
-    ),
-    (
-        "cmqt_flush_push_config_errors_total",
-        "Starts with [webpush] configured but unusable (key, screen login); push stayed off.",
-    ),
-    (
-        "cmqt_flush_push_store_errors_total",
-        "Subscription file problems: unreadable at start, or a change that could not be made.",
-    ),
-    (
-        "cmqt_flush_push_thread_errors_total",
-        "Sends made from the dispatcher itself because no thread could be started.",
-    ),
-    (
-        "cmqt_flush_push_removed_total",
-        "Subscriptions removed because their push service reported them gone (404 or 410).",
     ),
     (
         "cmqt_flush_log_amqp_errors_total",
@@ -524,36 +485,5 @@ mod tests {
         .unwrap();
         assert_eq!(new.probes_file.as_deref(), Some("/p.toml"));
         assert!(!new.self_metrics.is_none_or(|s| s.enabled));
-    }
-
-    #[test]
-    fn the_webpush_section_is_optional_and_strict() {
-        let base = "key_file = \"/k\"\ntarget = \"[::1]:9514\"\n";
-        assert!(toml::from_str::<Config>(base).unwrap().webpush.is_none());
-        let section = "[webpush]\nvapid_private_key_file = \"/v\"\nsubject = \"mailto:a@example.org\"\nsubscriptions_file = \"/s.json\"\n";
-        let w = toml::from_str::<Config>(&format!("{base}{section}"))
-            .unwrap()
-            .webpush
-            .unwrap();
-        assert_eq!(
-            (w.subject.as_str(), w.allow_origins.len()),
-            ("mailto:a@example.org", 0)
-        );
-        let w = toml::from_str::<Config>(&format!(
-            "{base}{section}allow_origins = [\"https://status.example.org\"]\n"
-        ))
-        .unwrap();
-        assert_eq!(
-            w.webpush.unwrap().allow_origins,
-            ["https://status.example.org"]
-        );
-        // A section without its key file, or with an unknown key, is refused.
-        assert!(
-            toml::from_str::<Config>(&format!(
-                "{base}[webpush]\nsubject = \"mailto:a@example.org\"\n"
-            ))
-            .is_err()
-        );
-        assert!(toml::from_str::<Config>(&format!("{base}{section}ttl = 60\n")).is_err());
     }
 }
