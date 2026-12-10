@@ -452,7 +452,7 @@ pub async fn run(cfg: Config) -> Result<(), String> {
     // VictoriaMetrics is asked every 15 s (local, free), but a report goes out only when the set CHANGED (and once after every (re)connect): the box pays for every
     // message. The relay must not treat silence as "nothing is firing" (the heartbeat is each tree's `_online`, every heartbeat period).
     let mut last_focus: Option<(String, u64)> = None;
-    // The kiosk's system feed (cksk, owner 2026-11-21: it runs off the relay, not a file on srv): link rates and pool aggregates as ONE retained document
+    // The kiosk's system feed (cksk: it runs off the relay, not a file on the host): link rates and pool aggregates as ONE retained document
     // `internal/srv/_system` in the old host feed's schema. Every 30 s the box is asked; it is published only when the document CHANGED (and once after every
     // (re)connect), because the box pays for every message (egress budget, D50). Clients ignore topics whose last segment starts with `_`; liveness is `_online`.
     let mut last_feed: Option<(String, u64)> = None;

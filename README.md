@@ -14,9 +14,10 @@ Contract: `corbet.obs` contracts v1 (§1 generation, §3 dashboards, §5 MQTT,
 | Part | Path | What |
 |---|---|---|
 | `cmqt` | `crates/cmqt` | Payload types, topic names, staleness rule, optional subscribe helper (feature `client`). No server dependencies. |
-| `cmqt-server` | `crates/cmqt-server` | `cmqt-server <config.toml>`: two broker connections (`public/`, `internal/`), evaluation every `interval_s`. |
+| `cmqt-server` | `crates/cmqt-server` | `cmqt-server <config.toml>`: one broker connection carrying both trees (`public/`, `internal/`), evaluation every `interval_s`. |
 | web | `web/` | TypeScript, mqtt.js over WebSocket, esbuild. `npm run typecheck`, `npm test`, `npm run build`. |
-| deploy | `deploy/` | `mosquitto.conf`, `public.acl`, `internal.acl`, `cmqt.example.toml`. |
+| relay | `crates/cmqt-relay` | The `cmqt` binary: `cmqt flush` and `cmqt unseal`, see below. |
+| deploy | `deploy/` | Example configuration: `cmqt.example.toml`, `mosquitto.conf`, `public.acl`, `internal.acl`, `flush.example.toml`, `flush-http.example.toml`, `unseal.example.toml`, `probes.example.toml`. |
 
 ## What the server does
 
@@ -24,11 +25,11 @@ Every `interval_s` it re-reads the manifest (a new generation replaces the
 board, a broken one is rejected and the old one keeps running), runs
 instant queries (`corbet:tile:value`, `ALERTS{alertstate="firing"}`, plus the
 once-a-minute cached read of `corbet:warning_lasting`, the box's recording of the long-lasting warnings), and per
-tile computes `v`, `d` (unit and decimals), `c` (threshold colour; a tile with `corbet.alerts` is coloured by its alerts alone, D86) and `s`:
+tile computes `v`, `d` (unit and decimals), `c` (threshold colour; a tile with `corbet.alerts` is coloured by its alerts alone) and `s`:
 
 * `issue`: one of the panel's `corbet.alerts` fires with the panel's `corbet.scope` labels (`*` in `alerts`: any alert name);
   an attention rule (`kind="attention"`) is never an issue, not on a tile and not on a topology node.
-  Charter D86: a critical alert is an issue and red; a warning (or an alert without severity) is an issue, orange,
+  A critical alert is an issue and red; a warning (or an alert without severity) is an issue, orange,
   only once it has lasted (lasting as defined by the box's recording rule `corbet:warning_lasting`); a warning that has not lasted
   is no issue and does not colour. If the lasting query fails or has never succeeded, no warning counts as lasting.
 * `greyed`: greyed screens, never queried
@@ -37,8 +38,10 @@ tile computes `v`, `d` (unit and decimals), `c` (threshold colour; a tile with `
 Publishing: retained, QoS 1, only when `d`, `c` or `s` changed (a tile's `t` is
 the time of its last change; nothing is re-sent periodically). Only `_online`
 carries a message expiry and goes out every heartbeat period (`online_every_s` rounded up to whole evaluation ticks), which
-its own `interval_s` field carries. Everything is re-sent after a (re)connect. Each tree
-has its own connection and its own retained last will on `_online`.
+its own `interval_s` field carries. Everything is re-sent after a (re)connect. Both trees
+share one broker connection, and a connection has one last will: it is the retained `offline`
+on the internal tree's `_online`. The public `_online` has no will and ends with its message
+expiry (3 x the heartbeat period), which the pages show as "observability unreachable".
 `_layout` (grid from `gridPos`, links, topology), `_playlist` (issues first)
 and `_online` (every heartbeat period, with the generation id) are published as in §5.
 On a generation mismatch (dashboards vs `prometheus_manifest`) `_online` says
@@ -55,18 +58,32 @@ The public tree is built from `dashboards/public/` only. As defence in depth,
 layout links and topology members that point at screens missing from the
 public tree are removed before publishing.
 
+Besides the boards the internal tree carries `_focus` (the (device, subsystem) pairs whose
+attention alert fires; a live message sent when the set changes, read by the relay's watcher) and
+`srv/_system` (a retained feed for kiosks: link rates and pool aggregates, built from the box's
+`corbet:cksk_*` recordings). After a (re)connect and after a new board, retained topics that no
+board publishes any more are cleared; `_maintenance` belongs to the relay and is never cleared.
+With `broker_url` the server reaches the broker over WebSocket (TLS), with a login from
+`broker_user` and `broker_password_file`, instead of Mosquitto's local listener.
+
 ## Relay: `cmqt flush` and `cmqt unseal`
 
 Binary `cmqt` (crate `cmqt-relay`) carries OTLP metrics one way from a
 durable RabbitMQ queue to VictoriaMetrics over sealed UDP/IPv6. Format:
 [docs/relay-datagram.md](docs/relay-datagram.md).
 `cmqt flush` also checks public names from outside ([docs/relay-probes.md](docs/relay-probes.md)).
+With `tokens_file` set it runs in HTTP mode instead of reading a queue: it takes OTLP/HTTP
+(`POST .../v1/metrics` and `.../v1/logs`, one bearer token per sender, behind a TLS-terminating
+proxy), packs, compresses and seals each request at once and sends the datagrams directly or through a
+durable RabbitMQ queue. That process also keeps a RAM history of the box's output topics
+(`GET .../api/v1/messages`, HTTP Basic, user `screen`), the maintenance marker, an optional
+long-term keep in PostgreSQL, and the box-silence watcher described above.
 Its HTTP library, tiny_http, is vendored with a small patch for timeouts and unread request
 bodies ([vendor/tiny_http/VENDORED.md](vendor/tiny_http/VENDORED.md)).
 
 | Command | Runs on | Config |
 |---|---|---|
-| `cmqt flush <flush.toml>` | relay (no root, 256 MiB) | `deploy/flush.example.toml` |
+| `cmqt flush <flush.toml>` | relay (no root, 256 MiB) | `deploy/flush.example.toml` (queue input), `deploy/flush-http.example.toml` (HTTP input) |
 | `cmqt unseal <unseal.toml>` | box (IPv6 only) | `deploy/unseal.example.toml` |
 
 Both expose Prometheus text counters on `metrics_listen`. The receive buffer
@@ -78,17 +95,20 @@ creates none). Decoding is automatic: protobuf or OTLP JSON.
 ## Web client
 
 Screen and door come from `location.hostname` (`<screen>.status.corbet.<ch|internal>`,
-bare name = `overview`); it connects to `wss://<same host>`, subscribes to
-`<screen>/#` and `_online`, draws a 24-column CSS grid (one column below 600 px),
+bare name = `overview`; `ch` is the public tree, `internal` the internal one); it connects to
+`wss://<same host>`, subscribes to `<tree>/<screen>/#`, `<tree>/_online` and `<tree>/_maintenance`
+(the relay's maintenance marker, shown as a banner), draws a 24-column CSS grid (one column below 600 px),
 real `<a href>` links, topology as SVG with every box linking to its device
-screen. Stale (`now - t > 3 x interval_s`), offline or never connected: a
+screen. Stale (more than 3 x `interval_s` since the last `_online` arrived), offline or never connected: a
 full-board "observability unreachable"; generation mismatch: "updating". For
 local work `?screen=srv&tld=internal` replaces the host name; the broker comes from the page's own
 origin, or for local work from the build (`CMQT_BROKER=ws://127.0.0.1:9001 npm run build`), never
-from the address bar: the page sends the screen login there.
+from the address bar: the page sends the screen login there. The public tree is read anonymously;
+for the internal tree the page asks for the screen login once per browser session.
 
-Bundle: see the build output (`dist/app.js`, about 344 KB, 108 KB gzipped, almost
-all of it mqtt.js).
+Bundle: see the build output (`dist/app.js`, about 346 KB, 109 KB gzipped, almost
+all of it mqtt.js). The build also writes a web app manifest and the icons (drawn by
+`icon.mjs`), so the page can be added to a home screen.
 
 ## Tests
 
@@ -131,6 +151,9 @@ overview, and the board after the server is killed):
 ```
 cargo build -p cmqt-server && (cd web && npm run build && node shots.mjs <out-dir>)
 ```
+
+`MOSQUITTO_BIN` and `CHROMIUM` name the broker and browser binaries (defaults: Mosquitto from Nix,
+`/usr/bin/chromium`).
 
 Notes: the page caps very tall panels at 12 grid rows; topology rows are squeezed to
 ranks within each group; on a phone the topology SVG scales down (small text).

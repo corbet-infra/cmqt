@@ -6,7 +6,7 @@ timeout_s = 10
 user_agent = "corbet-o11y-probe/1"
 
 [[probe]]
-software = "immich"
-host = "immich.corbet.ch"       # HTTPS on 443
+software = "webapp"
+host = "app.example.org"         # HTTPS on 443
 # path = "/"
 # expect = "below-500"          # or "200", "below-400"

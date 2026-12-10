@@ -41,7 +41,8 @@ const run = (cmd, args, opts = {}) => {
   return c;
 };
 
-// --- broker: local listener plus one WebSocket listener per door
+// --- broker: local listener plus one WebSocket listener per door. The page reads the trees by their prefix
+// (public/..., internal/...), so the listeners have no mount point and the ACLs do the separating.
 writeFileSync(
   join(tmp, "mosquitto.conf"),
   `per_listener_settings true
@@ -51,12 +52,10 @@ allow_anonymous true
 listener ${pPub} 127.0.0.1
 protocol websockets
 allow_anonymous true
-mount_point public/
 acl_file ${join(root, "deploy/public.acl")}
 listener ${pInt} 127.0.0.1
 protocol websockets
 allow_anonymous true
-mount_point internal/
 acl_file ${join(root, "deploy/internal.acl")}
 `,
 );

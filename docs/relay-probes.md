@@ -17,8 +17,8 @@ timeout_s = 10        # 1 up to interval_s; bounds one whole probe
 user_agent = "corbet-o11y-probe/1"
 
 [[probe]]
-software = "immich"            # label
-host = "immich.corbet.ch"      # HTTPS on 443; SNI and Host are this name
+software = "webapp"            # label
+host = "app.example.org"        # HTTPS on 443; SNI and Host are this name
 path = "/"                     # default "/"
 expect = "below-500"           # "below-500" (default) | "200" | "below-400"
 ```

@@ -71,7 +71,7 @@ export interface HostInfo {
 
 const SCREEN_NAME = /^[a-z0-9][a-z0-9.-]*$/;
 
-/** `<screen>.status.corbet.<ch|internal>`: one name per screen (infra charter B1/B2, Yves 2026-11-14: a sub-name, never a path); the
+/** `<screen>.status.corbet.<ch|internal>`: one name per screen (a sub-name, never a path); the
  * bare `status.corbet.<tld>` is the overview. A screen name may hold dots (`k8s.fra.brh`), each a label of the host name. */
 export function parseHost(hostname: string): HostInfo | null {
   const m = /^(?:(.+)\.)?status\.corbet\.(ch|internal)$/.exec(hostname.toLowerCase());

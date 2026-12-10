@@ -44,8 +44,6 @@ pub struct Config {
     pub watch: Option<crate::watch::Config>,
     /// The maintenance marker as retained MQTT topics for the status pages (a login with write rights on them).
     pub maintenance_mqtt: Option<crate::maintpub::Config>,
-    /// History cache cap in MiB (0 = off) and the file holding the `screen` password that guards
-    /// `/hist/api/v1/query_range` (HTTP Basic, user `screen`).
     /// Optional hard ceiling for the history cache in MiB (0 = none). The cache is on whenever
     /// `screen_password_file` is set; its size follows `ram_target_mib` (see `govern`).
     #[serde(default)]
@@ -71,6 +69,8 @@ pub struct Config {
     /// Switch to 3 only after the box's `cmqt unseal` understands it.
     #[serde(default = "default_format")]
     pub datagram_format: u8,
+    /// File holding the `screen` password (HTTP Basic, user `screen`) that guards the history of the box's
+    /// output, `GET .../api/v1/messages`. Setting it turns the history cache on.
     pub screen_password_file: Option<String>,
     pub key_file: String,
     /// Box address, e.g. `[2001:db8::1]:9514`.
