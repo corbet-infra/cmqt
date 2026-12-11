@@ -8,7 +8,7 @@ exclude = ["vendor"]
 version = "0.1.0"
 edition = "2024"
 license = "LGPL-3.0-only WITH LGPL-3.0-linking-exception"
-repository = "https://github.com/corbet-libre/cmqt"
+repository = "https://git.corbet.ch/corbet-infra/cmqt"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
