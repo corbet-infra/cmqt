@@ -124,6 +124,14 @@ checks retained topics, publish-on-change, refresh, last will on SIGKILL,
 expiry, VictoriaMetrics down, generation mismatch, republish after a broker
 restart, public/internal separation and the read-only public ACL.
 
+## Releases
+
+Each release is three files and a `SHA256SUMS` file on the forge's release page: `cmqt-v<version>-x86_64-unknown-linux-musl` (the relay,
+`cmqt flush` and `cmqt unseal`), `cmqt-server-v<version>-x86_64-unknown-linux-musl` and `cmqt-web-v<version>.tar.gz` (the web client's
+files, ready to serve). The binaries are static and need no libraries at run time: download them, compare the checksums, and run them
+(`cmqt --version` and `cmqt-server --version` name the release). A release is built from the tagged commit by `.ci/release-build.sh`,
+only when one is dispatched.
+
 ## State rules (contract §3, §3b)
 
 * Alerts match on `alertname` in the panel's `alerts` AND every label of its `scope` (a value may be a list, any of).

@@ -26,6 +26,11 @@ fn load<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, String> {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    // `cmqt --version`: the crate version, so a release can be checked against the version it names.
+    if a.get(1).map(String::as_str) == Some("--version") {
+        println!("cmqt {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     let r = match (a.get(1).map(String::as_str), a.get(2)) {
         (Some("flush"), Some(p)) => load::<flush::Config>(p).and_then(|mut c| {
             if flush::resolve_http(&mut c)? {
