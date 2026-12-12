@@ -21,12 +21,17 @@ use std::os::unix::fs::PermissionsExt;
 /// Version 1: the plaintext is line protocol. Version 2: the plaintext is one zstd frame of line
 /// protocol (every datagram compressed on its own, none depends on another).
 ///
-/// Version 3: as version 2, but the frame is compressed with the trained dictionary `dict/relay-v3.zdict`
-/// (dictionary id 3), shipped inside both `cmqt flush` and `cmqt unseal`. The receiver must understand
-/// version 3 before the relay sends it.
+/// Version 3 (retired, receive only): as version 2, but the frame is compressed with a dictionary
+/// (id 3) that is NOT part of this source tree. A receiver opens it only when the dictionary file is
+/// given at run time (`set_legacy_dict`); nothing sends it any more.
+///
+/// Version 5: as version 2, but the frame is compressed with the trained dictionary `dict/relay-v5.zdict`
+/// (dictionary id 5), shipped inside both `cmqt flush` and `cmqt unseal`. The receiver must understand
+/// version 5 before the relay sends it. (Version 4 is the log fragment below.)
 pub const VERSION: u8 = 1;
 pub const VERSION_ZSTD: u8 = 2;
-pub const VERSION_DICT: u8 = 3;
+pub const VERSION_DICT_LEGACY: u8 = 3;
+pub const VERSION_DICT: u8 = 5;
 /// Version 4: one fragment of a log batch. The plaintext is `batch_id` (u32), `index` (u16),
 /// `count` (u16), all big endian, then the fragment's bytes of the batch's zstd frame (level 3, no
 /// dictionary). `open` does not accept it; `open_fragment` does.
@@ -35,32 +40,41 @@ pub const VERSION_LOG_FRAGMENT: u8 = 4;
 pub const FRAGMENT_HEADER: usize = 8;
 /// Most fragments one batch may have: a 64 KiB batch needs at most 61, the rest is margin.
 pub const MAX_FRAGMENTS: usize = 256;
-static DICT: &[u8] = include_bytes!("../dict/relay-v3.zdict");
+static DICT: &[u8] = include_bytes!("../dict/relay-v5.zdict");
+/// Id of the retired dictionary of version 3 (the zstd header of the file given to `set_legacy_dict` must carry it).
+const LEGACY_DICT_ID: u32 = 3;
+/// Largest legacy dictionary file accepted.
+const LEGACY_DICT_MAX: usize = 1 << 20;
+static LEGACY_DICT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
 const LEVEL: i32 = 3;
 
 thread_local! {
     static COMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Compressor<'static>>> = const { std::cell::RefCell::new(None) };
     static DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
+    static LEGACY_DECOMPRESSOR: std::cell::RefCell<Option<zstd::bulk::Decompressor<'static>>> = const { std::cell::RefCell::new(None) };
 }
 
-static FORMAT_V3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FORMAT_DICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Datagram format the flusher sends: 2 (plain zstd frames) or 3 (dictionary). The receiver must
-/// understand 3 before the flusher is switched to it.
+/// Datagram format the flusher sends: 2 (plain zstd frames) or 5 (dictionary). The receiver must
+/// understand 5 before the flusher is switched to it. 3 is retired: its dictionary is not in this tree.
 pub fn set_format(v: u8) -> Result<(), String> {
     match v {
-        2 | 3 => {
-            FORMAT_V3.store(v == 3, std::sync::atomic::Ordering::Relaxed);
+        VERSION_ZSTD | VERSION_DICT => {
+            FORMAT_DICT.store(v == VERSION_DICT, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
-        _ => Err(format!("datagram_format {v}: expected 2 or 3")),
+        VERSION_DICT_LEGACY => Err(
+            "datagram_format 3 is retired (its dictionary is no longer shipped): use 5, or 2 for plain zstd".into(),
+        ),
+        _ => Err(format!("datagram_format {v}: expected 2 or 5")),
     }
 }
 
-/// One independent zstd frame of `raw` in the configured format (3: with the dictionary); the
+/// One independent zstd frame of `raw` in the configured format (5: with the dictionary); the
 /// context is reused per thread.
 pub fn compress(raw: &[u8]) -> Vec<u8> {
-    if !FORMAT_V3.load(std::sync::atomic::Ordering::Relaxed) {
+    if !FORMAT_DICT.load(std::sync::atomic::Ordering::Relaxed) {
         return zstd::bulk::compress(raw, LEVEL).unwrap_or_default();
     }
     compress_dict(raw)
@@ -78,12 +92,44 @@ fn compress_dict(raw: &[u8]) -> Vec<u8> {
     })
 }
 
-/// Inverse of `compress` for format 3, at most `max` bytes out.
+/// Inverse of `compress` for format 5, at most `max` bytes out.
 pub fn decompress(frame: &[u8], max: usize) -> Result<Vec<u8>, ()> {
     DECOMPRESSOR.with(|d| {
         let mut d = d.borrow_mut();
         if d.is_none() {
             *d = zstd::bulk::Decompressor::with_dictionary(DICT).ok();
+        }
+        d.as_mut().ok_or(())?.decompress(frame, max).map_err(|_| ())
+    })
+}
+/// Make a receiver understand the retired version 3 with the dictionary in `path`, read at run time.
+/// The file must be a zstd dictionary with id 3 (the one version 3 senders used). Without this call a
+/// version 3 datagram is refused.
+pub fn set_legacy_dict(path: &str) -> Result<(), String> {
+    let d = std::fs::read(path).map_err(|e| format!("legacy dictionary {path}: {e}"))?;
+    if d.len() < 8 || d.len() > LEGACY_DICT_MAX || d[..4] != 0xEC30_A437u32.to_le_bytes() {
+        return Err(format!("legacy dictionary {path}: not a zstd dictionary"));
+    }
+    let id = u32::from_le_bytes(d[4..8].try_into().unwrap());
+    if id != LEGACY_DICT_ID {
+        return Err(format!(
+            "legacy dictionary {path}: id {id}, expected {LEGACY_DICT_ID}"
+        ));
+    }
+    zstd::bulk::Decompressor::with_dictionary(&d)
+        .map_err(|e| format!("legacy dictionary {path}: {e}"))?;
+    LEGACY_DICT
+        .set(d)
+        .map_err(|_| "legacy dictionary set twice".to_string())
+}
+
+/// Inverse of the version 3 compression, at most `max` bytes out; `Err` when no legacy dictionary is set.
+fn decompress_legacy(frame: &[u8], max: usize) -> Result<Vec<u8>, ()> {
+    LEGACY_DECOMPRESSOR.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.is_none() {
+            let dict = LEGACY_DICT.get().ok_or(())?;
+            *d = zstd::bulk::Decompressor::with_dictionary(dict).ok();
         }
         d.as_mut().ok_or(())?.decompress(frame, max).map_err(|_| ())
     })
@@ -161,7 +207,7 @@ impl Sealer {
     }
     /// Seal an already compressed payload as version 2.
     pub fn seal_zstd(&mut self, compressed: &[u8]) -> Vec<u8> {
-        let v = if FORMAT_V3.load(std::sync::atomic::Ordering::Relaxed) {
+        let v = if FORMAT_DICT.load(std::sync::atomic::Ordering::Relaxed) {
             VERSION_DICT
         } else {
             VERSION_ZSTD
@@ -213,7 +259,8 @@ pub enum OpenError {
     Short,
     Version(u8),
     Auth,
-    /// Authenticated, but the zstd frame is bad or too large.
+    /// Authenticated, but the zstd frame is bad or too large, or it is a version 3 frame and no legacy
+    /// dictionary was given.
     Decompress,
 }
 
@@ -227,12 +274,19 @@ pub fn open(aead: &ChaCha20Poly1305, d: &[u8]) -> Result<Opened, OpenError> {
     if d.len() < HEADER + TAG {
         return Err(OpenError::Short);
     }
-    if d[0] != VERSION && d[0] != VERSION_ZSTD && d[0] != VERSION_DICT {
+    if d[0] != VERSION
+        && d[0] != VERSION_ZSTD
+        && d[0] != VERSION_DICT
+        && d[0] != VERSION_DICT_LEGACY
+    {
         return Err(OpenError::Version(d[0]));
     }
     let mut payload = decrypt(aead, d)?;
     if d[0] == VERSION_DICT {
         payload = decompress(&payload, MAX_DECOMPRESSED).map_err(|_| OpenError::Decompress)?;
+    } else if d[0] == VERSION_DICT_LEGACY {
+        payload =
+            decompress_legacy(&payload, MAX_DECOMPRESSED).map_err(|_| OpenError::Decompress)?;
     } else if d[0] == VERSION_ZSTD {
         payload = zstd::bulk::decompress(&payload, MAX_DECOMPRESSED)
             .map_err(|_| OpenError::Decompress)?;
@@ -574,13 +628,95 @@ mod tests {
     }
 
     #[test]
-    fn version_2_and_3_both_open() {
+    fn version_2_and_5_both_open() {
         let mut s = Sealer::new(aead());
         let line = b"cpu,host=a value=1 1\n".repeat(20);
-        let v3 = s.seal_version(VERSION_DICT, &compress_dict(&line));
+        let v5 = s.seal_version(VERSION_DICT, &compress_dict(&line));
         let v2 = s.seal_version(VERSION_ZSTD, &zstd::bulk::compress(&line, 3).unwrap());
-        assert_eq!(v3[0], VERSION_DICT);
-        assert_eq!(open(&aead(), &v3).unwrap().payload, line);
+        assert_eq!(v5[0], 5);
+        assert_eq!(open(&aead(), &v5).unwrap().payload, line);
         assert_eq!(open(&aead(), &v2).unwrap().payload, line);
+    }
+
+    #[test]
+    fn the_shipped_dictionary_is_the_neutral_one() {
+        // zstd dictionary header: magic, then the id
+        assert_eq!(DICT[..4], 0xEC30_A437u32.to_le_bytes());
+        assert_eq!(u32::from_le_bytes(DICT[4..8].try_into().unwrap()), 5);
+    }
+
+    #[test]
+    fn format_3_is_not_sendable_any_more() {
+        assert!(set_format(3).unwrap_err().contains("retired"));
+        assert!(set_format(4).is_err());
+    }
+
+    /// A stand-in for the retired dictionary: trained on throwaway text, its id set to 3. The real one
+    /// is not in this tree; it is given to a receiver at run time.
+    fn stand_in_legacy_dict() -> Vec<u8> {
+        let samples: Vec<Vec<u8>> = (0..4000)
+            .map(|i| {
+                format!(
+                    "legacy_metric_{},zone=example-{},instance=192.0.2.{}:9100 value={} 1767225600000000000\n",
+                    i % 17,
+                    i % 5,
+                    i % 200,
+                    i * 7
+                )
+                .repeat(3)
+                .into_bytes()
+            })
+            .collect();
+        let mut d = zstd::dict::from_samples(&samples, 4096).unwrap();
+        d[4..8].copy_from_slice(&LEGACY_DICT_ID.to_le_bytes());
+        d
+    }
+
+    #[test]
+    fn version_3_opens_only_with_a_legacy_dictionary_given_at_run_time() {
+        let dict = stand_in_legacy_dict();
+        let line =
+            b"legacy_metric_1,zone=example-1,instance=192.0.2.9:9100 value=7 1767225600000000000\n"
+                .repeat(8);
+        let frame = zstd::bulk::Compressor::with_dictionary(3, &dict)
+            .unwrap()
+            .compress(&line)
+            .unwrap();
+        let mut s = Sealer::new(aead());
+        let v3 = s.seal_version(VERSION_DICT_LEGACY, &frame);
+        // no dictionary yet: authenticated, but refused
+        assert_eq!(open(&aead(), &v3).err(), Some(OpenError::Decompress));
+        // a file that is not a dictionary, or has another id, is refused at start
+        let dir = std::env::temp_dir().join(format!("cmqt-legacy-dict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let junk = dir.join("junk");
+        std::fs::write(&junk, b"not a dictionary at all").unwrap();
+        assert!(
+            set_legacy_dict(junk.to_str().unwrap())
+                .unwrap_err()
+                .contains("not a zstd dictionary")
+        );
+        let mut other = dict.clone();
+        other[4..8].copy_from_slice(&9u32.to_le_bytes());
+        let wrong = dir.join("wrong");
+        std::fs::write(&wrong, &other).unwrap();
+        assert!(
+            set_legacy_dict(wrong.to_str().unwrap())
+                .unwrap_err()
+                .contains("id 9")
+        );
+        assert!(set_legacy_dict(dir.join("missing").to_str().unwrap()).is_err());
+        // the right file opens it
+        let good = dir.join("legacy.zdict");
+        std::fs::write(&good, &dict).unwrap();
+        set_legacy_dict(good.to_str().unwrap()).unwrap();
+        assert_eq!(open(&aead(), &v3).unwrap().payload, line);
+        // and a version 5 frame is still the new dictionary's
+        let v5 = s.seal_version(VERSION_DICT, &compress_dict(&line));
+        assert_eq!(open(&aead(), &v5).unwrap().payload, line);
+        std::fs::remove_file(&junk).unwrap();
+        std::fs::remove_file(&wrong).unwrap();
+        std::fs::remove_file(&good).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

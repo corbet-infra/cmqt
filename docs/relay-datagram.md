@@ -1,11 +1,11 @@
-# Relay datagram format, versions 1 to 4
+# Relay datagram format, versions 1 to 5
 
 `cmqt flush` (on the relay) sends, `cmqt unseal` (on the box) receives. The
 path is one-way UDP; the box never answers. Everything below is big endian.
 
 ```text
 offset  size  field
-0       1     version, 1 (plaintext line protocol), 2 (one zstd frame), 3 (one zstd frame with the trained dictionary) or 4 (one fragment of a log batch)
+0       1     version, 1 (plaintext line protocol), 2 (one zstd frame), 3 (retired: one zstd frame with an older dictionary), 4 (one fragment of a log batch) or 5 (one zstd frame with the trained dictionary)
 1       4     sender prefix: random per process start
 5       8     sequence number: 0, 1, 2 ... per prefix, one per datagram
 13      n+16  ChaCha20-Poly1305 ciphertext followed by the 16-byte tag
@@ -18,8 +18,9 @@ offset  size  field
 | AAD | The 13 header bytes, so version, prefix and sequence are authenticated. |
 | Plaintext | InfluxDB line protocol, newline-terminated lines, at most 1100 bytes. A line never splits across datagrams. A datagram is at most 1129 bytes, under the IPv6 minimum MTU of 1280. |
 | Version 2 | The sealed plaintext is ONE complete zstd frame (level 3) of newline-terminated line protocol, filled with as many lines as keep the COMPRESSED size at or below 1100 bytes. Every datagram is compressed on its own: none depends on another, so a lost datagram loses only its own lines. The receiver decompresses with a limit of 256 KiB; a bad or larger frame counts as `malformed`. The sender (HTTP mode of `cmqt flush`) seals version 2; the legacy RabbitMQ consumer mode still seals version 1. A receiver accepts both. |
-| Version 3 | As version 2, but the frame is compressed with the trained dictionary `crates/cmqt-relay/dict/relay-v3.zdict` (64 KiB, zstd dictionary id 3), compiled into both `cmqt flush` and `cmqt unseal`; a frame carries the id, so a receiver without the dictionary counts it `malformed`. The dictionary was trained by `tools/train-relay-dict.py` on 8 MiB of recorded real line protocol (`record_lines` in the flush config). Measured on held-out traffic (dictionary trained on the first 70%, tested on the last 30%): 214610 to 174222 bytes (-18.8%), 210 to 176 datagrams (-16%), compress time -25%. The sender emits version 3 only when `datagram_format = 3` is set in its config (default 2); switch it after the box runs a `cmqt unseal` that accepts 3. A receiver accepts 1, 2 and 3. Retraining changes the dictionary and so needs a new version byte. |
+| Version 3 | Retired. As version 2, but the frame was compressed with an earlier trained dictionary (zstd dictionary id 3) that was built from recorded traffic of a real system and is therefore NOT part of this repository. Nothing in this tree sends version 3 (`datagram_format = 3` is refused). `cmqt unseal` still opens it when the key `legacy_dict_file` names that dictionary file (read at run time, id checked); without the key a version 3 datagram counts as `malformed`. Remove the key once no sender sends 3. |
 | Version 4 | One fragment of a LOG batch, see below. Header, key, nonce and AAD are the same; only the plaintext differs. A receiver without `log_forward_url` authenticates and counts it and discards it. |
+| Version 5 | As version 2, but the frame is compressed with the trained dictionary `crates/cmqt-relay/dict/relay-v5.zdict` (64 KiB, zstd dictionary id 5), compiled into both `cmqt flush` and `cmqt unseal`; a frame carries the id, so a receiver without the dictionary counts it `malformed`. The dictionary is trained by `tools/train-relay-dict.py` on neutral sample line protocol made by `tools/gen-relay-sample.py` (made-up hosts, addresses from 192.0.2.0/24 and 2001:db8::/32, paths below `/srv/example`; deterministic, so the file can be rebuilt byte for byte). Never train it on recorded traffic: a dictionary carries fragments of its training text and the file is published. Measured on held-out sample lines (trained on the first 70%, tested on the last 30%): 190533 to 159877 bytes (-16.1%) against plain zstd level 3; real traffic compresses somewhat differently. The sender emits version 5 only when `datagram_format = 5` is set in its config (default 2); switch it after the box runs a `cmqt unseal` that accepts 5. A receiver accepts 1, 2 and 5 (and 3 with `legacy_dict_file`). Retraining changes the dictionary and so needs a new version byte (the next free one is 6). |
 | Version | A receiver rejects any version it does not know (`malformed`). A format change bumps the byte. |
 
 ## Version 4: log batches in fragments

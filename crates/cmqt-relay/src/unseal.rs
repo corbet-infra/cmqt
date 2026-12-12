@@ -32,6 +32,10 @@ pub struct Config {
     /// `http://127.0.0.1:9428/insert/jsonline?_stream_fields=host_name,unit&_msg_field=_msg&_time_field=_time`.
     /// Unset: log fragments are counted and discarded.
     pub log_forward_url: Option<String>,
+    /// File holding the retired dictionary of datagram version 3 (zstd dictionary id 3), so datagrams
+    /// of a sender that still sends version 3 are understood. Unset: version 3 is refused (counted
+    /// malformed). The file is not part of the source tree; remove this key once no sender sends 3.
+    pub legacy_dict_file: Option<String>,
 }
 fn default_rcvbuf() -> usize {
     8 << 20
@@ -181,6 +185,9 @@ pub struct Logs {
 
 pub fn run(cfg: Config) -> Result<(), String> {
     let aead = wire::load_key(&cfg.key_file)?;
+    if let Some(p) = &cfg.legacy_dict_file {
+        wire::set_legacy_dict(p)?;
+    }
     let counters = Counters::new(COUNTERS);
     if let Some(m) = &cfg.metrics_listen {
         metrics::serve(m, counters.clone())?;

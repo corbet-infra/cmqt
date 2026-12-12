@@ -59,14 +59,15 @@ pub struct Config {
     #[serde(default = "default_cpu_target")]
     pub cpu_target: f64,
     /// Append the converted line protocol of ingested requests to this file until it holds 8 MiB
-    /// (recorded real traffic for training the zstd dictionary, see docs/relay-datagram.md). Off when unset.
+    /// (recorded real traffic, for local measurements only: never train a published dictionary on it,
+    /// see docs/relay-datagram.md). Off when unset.
     pub record_lines: Option<String>,
     /// File holding the maintenance marker (`{"reason","since"}`), so it survives a restart; admin endpoint `/admin/maintenance`.
     pub maintenance_file: Option<String>,
     /// Long-term keep in PostgreSQL (D78); needs the history cache.
     pub keep: Option<crate::keep::Config>,
-    /// Datagram format sent to the box: 2 (zstd frames) or 3 (frames with the trained dictionary).
-    /// Switch to 3 only after the box's `cmqt unseal` understands it.
+    /// Datagram format sent to the box: 2 (zstd frames) or 5 (frames with the trained dictionary).
+    /// Switch to 5 only after the box's `cmqt unseal` understands it. 3 is retired.
     #[serde(default = "default_format")]
     pub datagram_format: u8,
     /// File holding the `screen` password (HTTP Basic, user `screen`) that guards the history of the box's
